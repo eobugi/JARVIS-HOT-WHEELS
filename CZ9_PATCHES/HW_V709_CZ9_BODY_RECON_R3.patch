@@ -1,0 +1,545 @@
+From 9338f372dba82a00a4ba3482c384e74af31729ea Mon Sep 17 00:00:00 2001
+From: JOANNA CZ9 <joanna@local.invalid>
+Date: Fri, 18 Dec 2026 10:22:24 +0100
+Subject: [PATCH] CZ9 V709 reconstruct body crop geometry and diagnostic wheel
+ proposals
+
+---
+ jarvis_hw/photo_body_v709.py                  | 263 ++++++++++++++++++
+ .../fixtures/photo_body_development_v709.json |  95 +++++++
+ tests/test_photo_body_v709.py                 | 151 ++++++++++
+ 3 files changed, 509 insertions(+)
+ create mode 100644 jarvis_hw/photo_body_v709.py
+ create mode 100644 tests/fixtures/photo_body_development_v709.json
+ create mode 100644 tests/test_photo_body_v709.py
+
+diff --git a/jarvis_hw/photo_body_v709.py b/jarvis_hw/photo_body_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b6140dccd4be0be0d77fdae6af0fef076961290
+--- /dev/null
++++ b/jarvis_hw/photo_body_v709.py
+@@ -0,0 +1,263 @@
++"""CZ9 R3 reconstruction: body crop diagnostics; no automatic identity or variant decisions."""
++import argparse
++import copy
++import math
++import json
++from PIL import Image
++from . import photo_visual_v709 as visual, photo_retry_v709 as retry
++from . import apple_photo_flow_v424 as flow, curation_v510 as curation
++from . import reference_quality_v585 as quality, rank_v474 as rank, bank_v525 as cache
++from .evidence import FLAGS
++from .workflow import digest,read_input
++from .transfer import hash_ok,write_new
++
++SCHEMA='jarvis-photo-body-v709-cz9-r3'
++WHEEL_ENGINES=('opencv_hough','scipy_ring','disabled')
++
++def clipped(box,size):
++    w,h=size
++    return [max(0,math.floor(box[0])),max(0,math.floor(box[1])),min(w,math.ceil(box[2])),min(h,math.ceil(box[3]))]
++
++def base_strip(box):
++    l,t,r,b=box;h=b-t
++    return [l,round(t+.51*h),r,round(t+.91*h)]
++
++def wide_strip(box,alt,size):
++    l,t,r,b=box;w=r-l;h=b-t
++    # Deliberately retain additional support; never replace the original crop.
++    wide=[l-.13*w,t+.42*h,r+.13*w,b+.08*h]
++    if alt is not None:
++        a,c,d,e=alt;ah=e-c
++        wide[0]=min(wide[0],max(a,l-.25*w))
++        wide[2]=max(wide[2],min(d,r+.25*w))
++        wide[1]=min(wide[1],max(t+.34*h,c+.42*ah))
++        wide[3]=max(wide[3],min(b+.18*h,e))
++    return clipped(wide,size)
++
++def circles(im,engine):
++    """Explicit native Hough or independent radial-gradient diagnostic. Scores not confidence."""
++    if engine not in WHEEL_ENGINES:raise ValueError('Explicit wheel engine required')
++    if engine=='disabled':return []
++    import numpy as np
++    # Bounded deterministic working resolution, coordinates mapped back exactly.
++    w,h=im.size
++    scaled=im.convert('L');scaled.thumbnail((320,160),Image.Resampling.LANCZOS)
++    sw,sh=scaled.size
++    if min(sw,sh)<24:return []
++    lo=max(3,round(sw*.025));hi=min(round(sw*.10),round(sh*.31))
++    if hi<lo:return []
++    arr=np.asarray(scaled,dtype=np.uint8)
++    found=[]
++    if engine=='opencv_hough':
++        import cv2
++        data=cv2.GaussianBlur(arr,(5,5),0)
++        raw=cv2.HoughCircles(data,cv2.HOUGH_GRADIENT,dp=1.2,minDist=lo*2,
++                             param1=100,param2=20,minRadius=lo,maxRadius=hi)
++        if raw is not None:
++            found=[(float(x),float(y),float(r),None) for x,y,r in raw[0][:40]]
++    else:
++        from scipy import ndimage
++        smooth=ndimage.gaussian_filter(arr.astype(np.float32)/255,1.0)
++        gx=ndimage.sobel(smooth,axis=1)/8
++        gy=ndimage.sobel(smooth,axis=0)/8
++        mags=[]
++        for r in range(lo,hi+1):
++            strength=np.zeros((sh,sw),dtype=np.float32);support=np.zeros_like(strength)
++            for i in range(16):
++                a=2*math.pi*i/16;dx=round(r*math.cos(a));dy=round(r*math.sin(a))
++                radial=(np.roll(gx,(-dy,-dx),(0,1))*math.cos(a)+np.roll(gy,(-dy,-dx),(0,1))*math.sin(a))
++                radial=np.maximum(radial,0)
++                strength+=radial;support+=(radial>.025)
++            strength/=16;support/=16
++            strength[(support<.50)|(strength<.035)]=0
++            strength[:r+1,:]=0;strength[-r-1:,:]=0;strength[:,:r+1]=0;strength[:,-r-1:]=0
++            peak=(strength==ndimage.maximum_filter(strength,size=max(3,r//2*2+1)))&(strength>0)
++            ys,xs=np.where(peak)
++            for y,x in zip(ys,xs):mags.append((float(strength[y,x]),int(x),int(y),r))
++        # Nonmaximum suppression across nearby radii and centers, no assumption of real wheels.
++        for score,x,y,r in sorted(mags,reverse=True):
++            if all(math.hypot(x-u,y-v)>max(r,s)*.6 for u,v,s,_ in found):
++                found.append((x,y,r,score))
++            if len(found)>=40:break
++    sx,sy=w/sw,h/sh
++    return [dict(x=x*sx,y=y*sy,radius=r*(sx+sy)/2,response=score)
++            for x,y,r,score in found if lo<=r<=hi and 0<=x<sw and 0<=y<sh]
++
++def wheel_pair(features,wide,size):
++    """Candidate pair only: similar radius, realistic separation, limited slope and bounds."""
++    if not visual.valid_px(wide,size) or not isinstance(features,list) or len(features)>40:raise ValueError('Circle geometry/limit')
++    l,t,r,b=wide;w=r-l;h=b-t
++    checked=[]
++    for f in features:
++        if not isinstance(f,dict) or not all(type(f.get(k)) in (int,float) and math.isfinite(f[k]) for k in ('x','y','radius')):
++            raise ValueError('Invalid circular feature')
++        x,y,rad=(f[k] for k in ('x','y','radius'))
++        if rad<=0 or not (.018*w<=rad<=.135*w) or not (rad<=x<=w-rad and rad<=y<=h-rad):
++            continue
++        if y<h*.24:continue
++        response=f.get('response')
++        if response is not None and (type(response) not in (int,float) or not math.isfinite(response) or not 0<=response<=1):
++            raise ValueError('Invalid radial response')
++        checked.append(f)
++    # Reject weak side lobes compared with the strongest radial candidate.
++    # Native Hough provides no comparable response, so this gate is SciPy-only.
++    measured=[f['response'] for f in checked if f.get('response') is not None]
++    if measured:
++        if len(measured)!=len(checked):raise ValueError('Mixed circle evidence')
++        checked=[f for f in checked if f['response']>=max(.035,.40*max(measured))]
++    options=[]
++    for i,a in enumerate(checked):
++        for z in checked[i+1:]:
++            a1,z1=sorted((a,z),key=lambda q:q['x'])
++            x1,y1,r1=(a1[k] for k in ('x','y','radius'));x2,y2,r2=(z1[k] for k in ('x','y','radius'))
++            dx=x2-x1;dy=abs(y2-y1);small=min(r1,r2);large=max(r1,r2)
++            if not (.22*w<=dx<=.78*w and dx>2.2*large and small/large>=.65 and dy<=.8*large):continue
++            # A horizontal, similar-sized pair is a geometric hypothesis, not a model score.
++            cost=abs(dx/w-.50)+dy/w+(1-small/large)*.35
++            box=clipped([l+x1-2.6*r1,t+min(y1,y2)-4.5*large,l+x2+2.6*r2,t+max(y1,y2)+1.55*large],size)
++            # Do not let a wheel-derived proposal leave the wider diagnostic strip.
++            box=[max(l,box[0]),max(t,box[1]),min(r,box[2]),min(b,box[3])]
++            if visual.valid_px(box,size):
++                radial=min(a1['response'],z1['response']) if a1.get('response') is not None else None
++                options.append((cost-(.60*radial if radial is not None else 0),box,a1,z1,cost,radial))
++    if not options:return None
++    selection,box,a,z,cost,radial=min(options,key=lambda k:(k[0],k[1]))
++    return dict(box=box,circles=[a,z],geometric_cost=cost,radial_response=radial,selection_cost=selection,circles_verified_as_wheels=False)
++
++def crop_quality(raw,box,others):
++    metrics=quality.measure(raw);issues=quality.flags(metrics)
++    conflict=[dict(card_index=c['index'],crop_overlap=visual.intersection(box,c['pixel_box'])/visual.area(box))
++              for c in others if visual.intersection(box,c['pixel_box'])/visual.area(box)>=.15]
++    if conflict:issues.append('other_card_overlap')
++    return dict(metrics=metrics,issues=issues,conflicts=conflict,ranking_allowed=not issues,geometry_verified=False)
++
++def rank_crop(im,box,others,kept,metrics,parent):
++    if not visual.valid_px(box,im.size):raise ValueError('Invalid body crop')
++    crop=im.crop(tuple(box)).convert('RGB');raw=visual.png(crop)
++    q=crop_quality(raw,box,others);result=None;diag=None
++    if q['ranking_allowed']:
++        filtered,diag=curation.prepare(raw,kept)
++        result=quality.annotate(rank.search(crop,rank.prepare(filtered),parent),metrics)
++        if any(c['reviewed'] is not False for c in result['candidates']):
++            raise ValueError('Unexpected reference review')
++    return dict(box=box,crop_sha256=digest(raw),size=list(crop.size),quality=q,
++                ranking=result,exclusions=diag,confirmed=False),raw
++
++def annotations(raw,ref,expected):
++    if digest(raw)!=retry.DEV_HASH or not hash_ok(expected) or flow.sha(ref)!=expected:
++        raise ValueError('Development annotation anchor mismatch')
++    im,_=retry.p705.image_info(raw)
++    if (set(ref)!={'schema','source_sha256','size','kind','independent','reviewed','note','regions'} or
++        ref['schema']!='jarvis-body-development-annotations-v709-cz9-r3' or
++        ref['source_sha256']!=digest(raw) or ref['size']!=list(im.size) or
++        ref['kind']!='assistant_approximate_development' or ref['independent'] is not False or
++        ref['reviewed'] is not False or not isinstance(ref['note'],str) or not ref['note'].strip()):
++        raise ValueError('Only approximate development annotations allowed')
++    rows=ref['regions']
++    if not isinstance(rows,list) or not 1<=len(rows)<=100:raise ValueError('Annotation limits')
++    ids=set()
++    for x in rows:
++        if set(x)!={'id','box'} or not isinstance(x['id'],str) or not x['id'] or x['id'] in ids or not visual.valid_px(x['box'],im.size):
++            raise ValueError('Annotation geometry')
++        ids.add(x['id'])
++    if any(visual.overlaps(a['box'],b['box'])[0]>=.8 for i,a in enumerate(rows) for b in rows[i+1:]):
++        raise ValueError('Duplicate annotations')
++    return rows
++
++def coverage(box,body):
++    return visual.intersection(box,body)/visual.area(body)
++
++def evaluate_geometry(cards,rows,refs):
++    """Pair independently of crops and labels, then measure each crop on the same rough annotations."""
++    edges={i:sorted([(-coverage(c['pixel_box'],ref['box']),j) for j,ref in enumerate(refs)
++                      if coverage(c['pixel_box'],ref['box'])>=.4]) for i,c in enumerate(cards)}
++    paired={}
++    def visit(i,seen):
++        for _,j in edges[i]:
++            if j in seen:continue
++            seen.add(j)
++            if j not in paired or visit(paired[j],seen):paired[j]=i;return True
++        return False
++    for i in sorted(edges,key=lambda i:(len(edges[i]),i)):visit(i,set())
++    by_index={r['index']:r for r in rows};details=[]
++    for j,ref in enumerate(refs):
++        if j not in paired:
++            details.append(dict(id=ref['id'],card_index=None,baseline_coverage=None,crops={}));continue
++        c=cards[paired[j]];rec=by_index[c['index']]
++        parts={}
++        for name,crop in rec['crops'].items():
++            parts[name]=dict(coverage=coverage(crop['box'],ref['box']),
++                             iou=visual.overlaps(crop['box'],ref['box'])[0])
++        details.append(dict(id=ref['id'],card_index=c['index'],baseline_coverage=coverage(c['pixel_box'],ref['box']),crops=parts))
++    summary={}
++    for name in ('base','wide','wheels'):
++        measures=[d['crops'][name] for d in details if name in d['crops']]
++        summary[name]=dict(measured=len(measures),coverage_at_least_90=sum(m['coverage']>=.9 for m in measures),
++                           mean_coverage=sum(m['coverage'] for m in measures)/len(measures) if measures else None,
++                           mean_iou=sum(m['iou'] for m in measures)/len(measures) if measures else None)
++    return dict(matched=len(paired),unmatched_annotations=len(refs)-len(paired),summary=summary,details=details,
++                independent=False,human_reviewed=False,physical_geometry_verified=False)
++
++def build(raw,assignment,assignment_hash,bank_raw,bank_hash,*,geometry_engine,wheel_engine,
++          development_annotations=None,annotations_hash=None):
++    if wheel_engine not in WHEEL_ENGINES:raise ValueError('Explicit wheel engine required')
++    # Dependency check before processing; no unannounced fallback.
++    if wheel_engine=='opencv_hough':import cv2
++    im=retry.checked_assignment(assignment,assignment_hash,raw)
++    cards=assignment['cards']
++    if (development_annotations is None)!=(annotations_hash is None):
++        raise ValueError('Complete annotation anchor required')
++    refs_for_eval=annotations(raw,development_annotations,annotations_hash) if development_annotations is not None else None
++    geo=visual.link_geometry(cards,visual.local_geometry(im,geometry_engine),im.size)
++    alt={r['card_index']:r['box'] for r in geo if r['state']=='matched_alternative'}
++    _,kept,metrics,bankdiag=visual.anchored_bank(bank_raw,bank_hash,raw)
++    rows=[];images={}
++    with cache.scope():
++        for c in cards:
++            i=c['index'];b=c['pixel_box'];base=base_strip(b);wide=wide_strip(b,alt.get(i),im.size)
++            features=circles(im.crop(tuple(wide)),wheel_engine)
++            wheels=wheel_pair(features,wide,im.size)
++            boxes={'base':base,'wide':wide}
++            if wheels:boxes['wheels']=wheels['box']
++            others=[x for x in cards if x['index']!=i]
++            crops={}
++            for name,box in boxes.items():
++                crops[name],data=rank_crop(im,box,others,kept,metrics,digest(raw))
++                images[f'C{i:04d}_{name}.png']=data
++            names=[part['ranking']['candidates'][0]['variant'] for part in crops.values()
++                   if part['ranking'] and part['ranking']['candidates']]
++            rows.append(dict(index=i,crops=crops,local_alt_used=i in alt,wheel_proposal=wheels,circular_features=features,
++                             name_review=copy.deepcopy(c['name_review']),variant_options=copy.deepcopy(c['variant_options']),
++                             first_label_consistent=(len(set(x.casefold() for x in names))==1) if len(names)>=2 else None,
++                             visual_name_promoted=False,confirmed=False))
++    measurement=evaluate_geometry(cards,rows,refs_for_eval) if refs_for_eval is not None else None
++    report=dict(schema=SCHEMA,source_sha256=digest(raw),assignment_sha256=assignment_hash,bank_sha256=bank_hash,
++                geometry_engine=geometry_engine,wheel_engine=wheel_engine,geometry_sha256=flow.sha(geo),geometry=geo,
++                size=list(im.size),body_rows=rows,bank=bankdiag,baseline_count=len(cards),
++                annotations_sha256=annotations_hash,geometry_measurement=measurement,
++                physical_geometry_verified=False,visual_names_promoted=0,**FLAGS)
++    return report,images
++
++def run(root,photo,assignment,assignment_hash,bank,bank_hash,out,*,geometry_engine,wheel_engine,
++        development_annotations=None,annotations_hash=None):
++    raw=read_input(photo);a=flow.external_json(assignment)
++    ref=flow.external_json(development_annotations) if development_annotations is not None else None
++    report,images=build(raw,a,assignment_hash,read_input(bank),bank_hash,geometry_engine=geometry_engine,
++                        wheel_engine=wheel_engine,development_annotations=ref,annotations_hash=annotations_hash)
++    folder=flow.new_dir(root,out)
++    for name,data in images.items():flow.write_blob(folder/name,data)
++    write_new(folder/'body_review.json',report)
++    return dict(report=str(folder/'body_review.json'),report_sha256=flow.sha(report),crops=len(images),**FLAGS)
++
++def main(argv=None):
++    p=argparse.ArgumentParser(description=__doc__)
++    for name in ('root','photo','assignment','assignment_hash','bank','bank_hash','out'):p.add_argument(name)
++    p.add_argument('--geometry-engine',choices=visual.ENGINES,required=True)
++    p.add_argument('--wheel-engine',choices=WHEEL_ENGINES,required=True)
++    p.add_argument('--development-annotations');p.add_argument('--annotations-hash')
++    q=p.parse_args(argv)
++    print(json.dumps(run(q.root,q.photo,q.assignment,q.assignment_hash,q.bank,q.bank_hash,q.out,
++                          geometry_engine=q.geometry_engine,wheel_engine=q.wheel_engine,
++                          development_annotations=q.development_annotations,annotations_hash=q.annotations_hash),ensure_ascii=False))
++
++if __name__=='__main__':main()
+diff --git a/tests/fixtures/photo_body_development_v709.json b/tests/fixtures/photo_body_development_v709.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..839cb29d8d04e22f66a31992b96a4ac8b88535bf
+--- /dev/null
++++ b/tests/fixtures/photo_body_development_v709.json
+@@ -0,0 +1,95 @@
++{
++  "schema": "jarvis-body-development-annotations-v709-cz9-r3",
++  "source_sha256": "8d6dbfd79e89ddd2b21a982d86c5176914172c00da83b58ae8dfaddc6770895f",
++  "size": [
++    1608,
++    1194
++  ],
++  "kind": "assistant_approximate_development",
++  "independent": false,
++  "reviewed": false,
++  "note": "Approximate manual boxes inspected on 804x597 preview and multiplied by two. Blister toy only; not verified by a human and not independent.",
++  "regions": [
++    {
++      "id": "B01",
++      "box": [
++        238,
++        242,
++        484,
++        318
++      ]
++    },
++    {
++      "id": "B02",
++      "box": [
++        574,
++        232,
++        834,
++        306
++      ]
++    },
++    {
++      "id": "B03",
++      "box": [
++        1000,
++        234,
++        1260,
++        314
++      ]
++    },
++    {
++      "id": "B04",
++      "box": [
++        220,
++        662,
++        478,
++        736
++      ]
++    },
++    {
++      "id": "B05",
++      "box": [
++        594,
++        612,
++        846,
++        698
++      ]
++    },
++    {
++      "id": "B06",
++      "box": [
++        992,
++        604,
++        1252,
++        690
++      ]
++    },
++    {
++      "id": "B07",
++      "box": [
++        198,
++        1028,
++        476,
++        1128
++      ]
++    },
++    {
++      "id": "B08",
++      "box": [
++        588,
++        980,
++        828,
++        1114
++      ]
++    },
++    {
++      "id": "B09",
++      "box": [
++        998,
++        1012,
++        1262,
++        1110
++      ]
++    }
++  ]
++}
+diff --git a/tests/test_photo_body_v709.py b/tests/test_photo_body_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..670b87a1d9eb07309611bc6a7faea8710fb1161f
+--- /dev/null
++++ b/tests/test_photo_body_v709.py
+@@ -0,0 +1,151 @@
++"""CZ9 R3: approximate development annotations, explicit wheel geometry, actual offline ranking."""
++import copy
++import importlib.util
++import json
++import os
++import tempfile
++import unittest
++from collections import Counter
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image,ImageDraw
++from jarvis_hw import photo_body_v709 as b
++from jarvis_hw import photo_recognition_v705 as p
++
++ROOT=Path(__file__).resolve().parents[2]
++E=Path(os.environ.get('HW_V705_EVIDENCE','/nonexistent'))
++PHOTO=Path(os.environ.get('HW_V705_PHOTO','/nonexistent'))
++BANK=ROOT/'HOT_WHEELS_V104_PREVIEW'/'references454.json'
++REF=Path(__file__).resolve().parent/'fixtures/photo_body_development_v709.json'
++REF_HASH='80500560500ee4eb4c16c0f3acc6a606f3b803dbfe34ed15259e55cadc98c9c8'
++ANCHOR='806297fa6e837c923206bfdeba28b4c581bd54ad3865ee3d63b6d5bc2c90bfb2'
++
++def f(x,y,r,response=None):
++    return dict(x=x,y=y,radius=r,response=response)
++
++class Geometry(unittest.TestCase):
++    def test_strips(self):
++        base=[20,20,180,180]
++        narrow=b.base_strip(base);wide=b.wide_strip(base,None,(200,200))
++        self.assertEqual(narrow,[20,102,180,166])
++        self.assertTrue(b.visual.valid_px(wide,(200,200)))
++        self.assertEqual(b.visual.intersection(narrow,wide),b.visual.area(narrow))
++        alt=b.wide_strip(base,[0,0,200,200],(200,200))
++        self.assertTrue(b.visual.valid_px(alt,(200,200)))
++    def test_pair_controlled_geometry(self):
++        features=[f(60,65,16),f(170,65,16)]
++        q=b.wheel_pair(features,[0,0,240,100],(240,100))
++        self.assertIsNotNone(q);self.assertFalse(q['circles_verified_as_wheels'])
++        self.assertEqual(q['box'],[18,0,212,90])
++    def test_pair_rejects_bad_geometry(self):
++        for features in ([f(60,65,16),f(170,30,16)],
++                         [f(60,65,16),f(170,65,6)],
++                         [f(60,65,16),f(80,65,16)],
++                         [f(60,65,16),f(238,65,16)]):
++            self.assertIsNone(b.wheel_pair(features,[0,0,240,100],(240,100)))
++        with self.assertRaises(ValueError):b.wheel_pair([f(float('nan'),65,16)],[0,0,240,100],(240,100))
++    def test_real_synthetic_circle_detector(self):
++        im=Image.new('RGB',(240,100),'#dddddd');d=ImageDraw.Draw(im)
++        d.ellipse((45,49,77,81),fill='#101010');d.ellipse((155,49,187,81),fill='#101010')
++        found=b.circles(im,'scipy_ring')
++        pair=b.wheel_pair(found,[0,0,240,100],im.size)
++        self.assertIsNotNone(pair)
++        a,z=pair['circles']
++        self.assertLessEqual(abs(a['x']-61),2);self.assertLessEqual(abs(z['x']-171),2)
++        self.assertLessEqual(abs(a['radius']-16),2);self.assertLessEqual(abs(z['radius']-16),2)
++        self.assertFalse(pair['circles_verified_as_wheels'])
++    def test_explicit_engine(self):
++        im=Image.new('RGB',(240,100),'gray')
++        self.assertEqual(b.circles(im,'disabled'),[])
++        with self.assertRaises(ValueError):b.circles(im,'auto')
++        if importlib.util.find_spec('cv2') is None:
++            with self.assertRaises(ModuleNotFoundError):b.circles(im,'opencv_hough')
++        self.assertEqual(b.circles(im,'scipy_ring'),[])
++    def test_quality_uniform_and_conflict(self):
++        im=Image.new('RGB',(120,100),'gray')
++        q=b.crop_quality(b.visual.png(im),[0,0,120,100],[])
++        self.assertFalse(q['ranking_allowed']);self.assertIn('reference_low_contrast',q['issues'])
++        d=ImageDraw.Draw(im);d.rectangle((10,20,100,60),fill='red');d.ellipse((30,20,70,90),fill='blue')
++        q=b.crop_quality(b.visual.png(im),[0,0,120,100],[dict(index=2,pixel_box=[50,0,120,100])])
++        self.assertFalse(q['ranking_allowed']);self.assertIn('other_card_overlap',q['issues'])
++    def test_one_to_one_measurement(self):
++        cards=[dict(index=1,pixel_box=[0,0,100,100]),dict(index=2,pixel_box=[20,0,120,100])]
++        refs=[dict(id='A',box=[25,30,75,60]),dict(id='B',box=[80,30,120,60])]
++        rows=[dict(index=1,crops={'base':dict(box=[0,0,100,100])}),dict(index=2,crops={'base':dict(box=[20,0,120,100])})]
++        result=b.evaluate_geometry(cards,rows,refs)
++        self.assertEqual(result['matched'],2)
++        self.assertEqual(len({d['card_index'] for d in result['details']}),2)
++        self.assertFalse(result['physical_geometry_verified'])
++
++@unittest.skipUnless(E.is_dir() and PHOTO.is_file(),'Explicit development evidence required')
++class Replay(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        d,h=p.replay_desk(E,PHOTO,ANCHOR)
++        cls.a,_=p.build(d,h,PHOTO,ROOT/b.retry.CAT,ROOT/b.retry.REFS)
++        cls.raw=PHOTO.read_bytes();cls.h=b.flow.sha(cls.a);cls.ref=json.loads(REF.read_text())
++        cls.before=copy.deepcopy(cls.a)
++        cls.tmp=tempfile.TemporaryDirectory();folder=Path(cls.tmp.name)
++        a=folder/'assignment.json';a.write_text(json.dumps(cls.a))
++        cls.receipt=b.run(ROOT,PHOTO,a,cls.h,BANK,b.visual.BANK_SHA,folder/'result',
++                          geometry_engine='scipy_reconstruction',wheel_engine='scipy_ring',
++                          development_annotations=REF,annotations_hash=REF_HASH)
++        cls.out=folder/'result';cls.report=b.flow.local_json(cls.out/'body_review.json')
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++    def test_annotations_binding(self):
++        self.assertEqual(b.flow.sha(self.ref),REF_HASH)
++        self.assertEqual(len(b.annotations(self.raw,self.ref,REF_HASH)),9)
++        ref=copy.deepcopy(self.ref);ref['independent']=True
++        with self.assertRaises(ValueError):b.annotations(self.raw,ref,b.flow.sha(ref))
++        ref=copy.deepcopy(self.ref);ref['regions'].append(dict(ref['regions'][0],id='extra'))
++        with self.assertRaises(ValueError):b.annotations(self.raw,ref,b.flow.sha(ref))
++        with self.assertRaises(ValueError):b.annotations(b'other',self.ref,REF_HASH)
++        with self.assertRaises(ValueError):b.annotations(self.raw,self.ref,'0'*64)
++    def test_real_body_coverage(self):
++        m=self.report['geometry_measurement'];self.assertEqual(m['matched'],9)
++        self.assertEqual(m['summary']['base']['coverage_at_least_90'],6)
++        self.assertEqual(m['summary']['wide']['coverage_at_least_90'],9)
++        self.assertEqual(m['summary']['wheels']['coverage_at_least_90'],2)
++        self.assertGreater(m['summary']['wide']['mean_coverage'],m['summary']['base']['mean_coverage'])
++        self.assertLess(m['summary']['wide']['mean_iou'],m['summary']['base']['mean_iou'])
++        self.assertFalse(m['human_reviewed'])
++        print('BODY_GEOMETRY',m['summary'])
++    def test_real_ranking_and_preservation(self):
++        self.assertEqual(self.a,self.before)
++        rows=self.report['body_rows'];self.assertEqual(len(rows),9)
++        self.assertEqual(self.report['bank']['eligible_reviewed'],0)
++        self.assertEqual(sum(r['name_review']['preferred_review_name'] is not None for r in rows),4)
++        counts={}
++        for name in ('base','wide','wheels'):
++            counts[name]=Counter(r['crops'][name]['ranking']['reason'] if r['crops'][name]['ranking'] else 'quality_blocked' for r in rows if name in r['crops'])
++        self.assertEqual(counts['base'],Counter(weak=8,provisional=1))
++        self.assertEqual(counts['wide'],Counter(weak=6,provisional=1,quality_blocked=2))
++        self.assertEqual(counts['wheels'],Counter(weak=8,ambiguous=1))
++        self.assertTrue(all(r['first_label_consistent'] is False for r in rows))
++        for c,r in zip(self.a['cards'],rows):
++            self.assertEqual(c['name_review'],r['name_review'])
++            self.assertEqual(c['variant_options'],r['variant_options'])
++            self.assertFalse(r['visual_name_promoted']);self.assertFalse(r['confirmed'])
++            self.assertFalse(r['wheel_proposal']['circles_verified_as_wheels'])
++            for name,crop in r['crops'].items():
++                data=(self.out/f"C{r['index']:04d}_{name}.png").read_bytes()
++                self.assertEqual(b.digest(data),crop['crop_sha256'])
++                if crop['ranking']:
++                    self.assertTrue(all(x['reviewed'] is False for x in crop['ranking']['candidates']))
++        self.assertEqual(len(list(self.out.glob('*.png'))),27)
++        self.assertEqual(self.receipt['report_sha256'],b.flow.sha(self.report))
++        print('BODY_RANKING',counts,'report',self.receipt['report_sha256'])
++    def test_annotations_are_not_algorithm_input(self):
++        no_ref,images=b.build(self.raw,self.a,self.h,BANK.read_bytes(),b.visual.BANK_SHA,
++                             geometry_engine='scipy_reconstruction',wheel_engine='scipy_ring')
++        self.assertIsNone(no_ref['geometry_measurement'])
++        self.assertEqual(no_ref['body_rows'],self.report['body_rows'])
++        self.assertEqual(no_ref['geometry_sha256'],self.report['geometry_sha256'])
++        self.assertTrue(all(b.digest(data)==b.digest((self.out/name).read_bytes()) for name,data in images.items()))
++    def test_tamper_assignment(self):
++        a=copy.deepcopy(self.a);a['cards'][0]['pixel_box'][0]+=1
++        with self.assertRaises(ValueError):b.build(self.raw,a,self.h,BANK.read_bytes(),b.visual.BANK_SHA,geometry_engine='scipy_reconstruction',wheel_engine='disabled')
++
++if __name__=='__main__':unittest.main()
+-- 
+2.56.1
+

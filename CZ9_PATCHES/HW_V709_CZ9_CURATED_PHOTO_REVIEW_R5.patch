@@ -1,0 +1,447 @@
+diff --git a/jarvis_hw/curated_photo_review_v709.py b/jarvis_hw/curated_photo_review_v709.py
+new file mode 100644
+index 0000000..d7596cc
+--- /dev/null
++++ b/jarvis_hw/curated_photo_review_v709.py
+@@ -0,0 +1,265 @@
++"""CZ9 R5: connect curated reference images to existing card geometry and OCR review.
++Diagnostic only: no automatic identity, variant, count or valuation decisions.
++"""
++import argparse
++import copy
++import json
++from pathlib import Path
++from . import reference_curation_v709 as curator, photo_body_v709 as body
++from . import photo_visual_v709 as visual, photo_retry_v709 as retry
++from . import apple_photo_flow_v424 as flow, rank_v474 as rank
++from .evidence import FLAGS
++from .rank import identity_tokens
++from .workflow import digest, read_input
++from .transfer import hash_ok, write_new
++
++SCHEMA = 'jarvis-curated-photo-review-v709-r5'
++
++
++def checked_retry(report, anchor, assignment, a_hash):
++    """Use optional hash-bound R1 text evidence; preserve the original OCR review."""
++    if report is None and anchor is None:
++        return {}
++    if (not hash_ok(anchor) or not isinstance(report, dict) or flow.sha(report) != anchor
++            or report.get('schema') != retry.SCHEMA
++            or report.get('assignment_sha256') != a_hash
++            or report.get('source_sha256') != assignment['source_sha256']
++            or any(report.get(k) is not False for k in FLAGS)
++            or report.get('confirmed') is not False):
++        raise ValueError('Retry report anchor mismatch')
++    rows = report['rows']
++    cards = {c['index']: c for c in assignment['cards']}
++    out = {}
++    for row in rows:
++        i = row['index']
++        if i not in cards or i in out or row.get('confirmed') is not False:
++            raise ValueError('Retry card mismatch')
++        c = cards[i]
++        old = c['name_review']
++        new = row['retry_review']
++        expected = sorted(set(old['candidates']) | set(new['candidates']))
++        preferred = old['preferred_review_name']
++        proposed = new['preferred_review_name']
++        if proposed is not None and proposed not in new['candidates']:
++            raise ValueError('Unbound retry name')
++        if preferred is None and proposed and (not old['candidates'] or set(old['candidates']) == {proposed}):
++            preferred = proposed
++        if (row['baseline_review'] != old or row['variant_options'] != c['variant_options']
++                or row['candidates'] != expected or row['preferred_review_name'] != preferred):
++            raise ValueError('Retry would alter baseline or variant evidence')
++        out[i] = copy.deepcopy(row)
++    if set(out) != set(cards):
++        raise ValueError('Incomplete retry report')
++    return out
++
++
++def plan_crops(im, cards, geometry_engine, wheel_engine):
++    if geometry_engine not in visual.ENGINES or wheel_engine not in body.WHEEL_ENGINES:
++        raise ValueError('Explicit geometry and wheel engines required')
++    if wheel_engine == 'opencv_hough':
++        import cv2
++    geo = visual.link_geometry(cards, visual.local_geometry(im, geometry_engine), im.size)
++    alt = {r['card_index']: r['box'] for r in geo if r['state'] == 'matched_alternative'}
++    plan = []
++    for c in cards:
++        i, b = c['index'], c['pixel_box']
++        wide = body.wide_strip(b, alt.get(i), im.size)
++        boxes = {'base': body.base_strip(b), 'wide': wide}
++        wheel = body.wheel_pair(body.circles(im.crop(tuple(wide)), wheel_engine), wide, im.size)
++        if wheel:
++            boxes['wheels'] = wheel['box']
++        plan.append((c, boxes, wheel))
++    return geo, plan
++
++
++def parent_features(raw, im, source_group, source_uri):
++    sha, pix, fps = digest(raw), curator.pixels(im), curator.holdout.fingerprints(raw)
++    return dict(manifest=dict(source_group=source_group, source_uri=source_uri),
++                parent_sha256=sha, parent_pixel_sha256=pix, parent_fingerprints=fps,
++                sha256=sha, pixel_sha256=pix, fingerprints=fps)
++
++
++def query_features(parent, im, box):
++    # Compare parent AND crop identities, even for blocked diagnostic crops.
++    crop = im.crop(tuple(box))
++    data = visual.png(crop)
++    return dict(parent, sha256=digest(data), pixel_sha256=curator.pixels(crop),
++                fingerprints=curator.holdout.fingerprints(data)), data
++
++
++def eligible_bank(bank, query):
++    """Conservative whole-session exclusion, including transitive rejected bridges."""
++    groups = curator.groups([r for r, _, _ in bank] + query)
++    blocked = set(groups[len(bank):])
++    records, source_groups = [], {}
++    excluded = 0
++    for i, (row, decision, data) in enumerate(bank):
++        if not decision['reference_eligible']:
++            continue
++        if groups[i] in blocked:
++            excluded += 1
++            continue
++        rec = dict(image=data, sha256=row['sha256'], parent_sha256=row['parent_sha256'],
++                   variant=decision['decision']['page_id'], source=row['manifest']['source_uri'],
++                   reviewed=False)
++        records.append(rec)
++        source_groups[rec['sha256']] = groups[i]
++    return records, source_groups, excluded
++
++
++def rank_crop(im, data, records, compiled, parent_sha, pages, sources):
++    if not records:
++        return dict(status='no_eligible_references', visual=[], coarse=[])
++    # Both methods see identical allowable image records. V474 incorporates
++    # shape, paint and markings; scores are experimental, not probabilities.
++    coarse_query = curator.coarse(data)
++    scores = {}
++    for rec, desc in records:
++        pid = rec['variant']
++        distance = sum(abs(a-b) for a,b in zip(coarse_query, desc)) / len(desc)
++        candidate = (distance, rec['sha256'])
++        if pid not in scores or candidate < scores[pid]:
++            scores[pid] = candidate
++    coarse = [dict(page_id=pid, name=pages[pid]['name'], rgb_distance=distance,
++                   reference_sha256=sha, source_group=sources[sha])
++              for pid, (distance, sha) in sorted(scores.items(), key=lambda x:(x[1][0],x[0]))[:3]]
++    # The parent hash has already been excluded globally; still pass it to V474.
++    result = rank.search(im, compiled, parent_sha)
++    options = []
++    for r in result['candidates']:
++        pid, sha = r['variant'], r['sha256']
++        if pid not in pages or sha not in sources or r['reviewed'] is not False:
++            raise ValueError('Unexpected ranking identity or approval')
++        options.append(dict(page_id=pid, name=pages[pid]['name'], reference_sha256=sha,
++                            source_group=sources[sha], score=r['combined'],
++                            shape=r['shape'], color=r['color'], decals=r['decals'],
++                            hue_difference=r['hue_difference'], badge_match=r['badge_match']))
++    return dict(status=result['reason'], visual=options, coarse=coarse,
++                margin=result['margin'], confirmed=False)
++
++
++def summarize(views, candidates, preferred):
++    """Agreement is descriptive; correlated views never become independent votes."""
++    usable = [v for v in views.values() if v['ranking'] and v['ranking']['visual']]
++    # Identical crops must not inflate view count.
++    unique = {v['crop_sha256']: v for v in usable}
++    leaders = [v['ranking']['visual'][0] for v in unique.values()]
++    ids = {x['page_id'] for x in leaders}
++    names = {tuple(identity_tokens(n)) for n in candidates}
++    top = leaders[0] if leaders and len(ids) == 1 else None
++    if not leaders:
++        state = 'no_visual_candidate'
++    elif len(leaders) < 2:
++        state = 'single_distinct_view'
++    elif len(ids) != 1:
++        state = 'visual_views_disagree'
++    elif any(v['ranking']['status'] != 'provisional' for v in unique.values()):
++        state = 'weak_or_ambiguous'
++    elif preferred and identity_tokens(preferred) != identity_tokens(top['name']):
++        state = 'conflict_with_ocr'
++    elif names and tuple(identity_tokens(top['name'])) not in names:
++        state = 'conflict_with_ocr'
++    elif names:
++        state = 'consistent_with_ocr_name'
++    else:
++        state = 'visual_only_review'
++    return dict(state=state, distinct_ranked_views=len(unique), leader_page_ids=sorted(ids),
++                consistent_page_id=top['page_id'] if top else None, independent_votes=False,
++                ocr_preferred_preserved=preferred, visual_name_promoted=False)
++
++
++def build(root, raw, assignment, assignment_hash, index, bank_folder, bank_hash, *,
++          source_group, source_uri, geometry_engine, wheel_engine,
++          retry_report=None, retry_hash=None):
++    if not curator.text_ok(source_group, 1000) or not curator.text_ok(source_uri, 1000):
++        raise ValueError('Explicit query provenance required')
++    im = retry.checked_assignment(assignment, assignment_hash, raw)
++    if assignment.get('catalog_sha256') != curator.CAT_SHA['V26']:
++        raise ValueError('Assignment catalog mismatch')
++    retry_rows = checked_retry(retry_report, retry_hash, assignment, assignment_hash)
++    bank, sealed = curator.verify_sealed(root, index, bank_folder, bank_hash)
++    if sealed['role'] != 'bank':
++        raise ValueError('Sealed bank required')
++    _, pages = curator.catalog(index)
++    geo, plan = plan_crops(im, assignment['cards'], geometry_engine, wheel_engine)
++    # First prepare every query view. All query crops share one parent photo and
++    # declared provenance; exclude matching bank components before any ranking.
++    query, drafts, images = [], [], {}
++    # Parent row blocks related references even when no card is detected.
++    parent = parent_features(raw, im, source_group, source_uri)
++    query.append(parent)
++    for c, boxes, wheel in plan:
++        others = [x for x in assignment['cards'] if x['index'] != c['index']]
++        parts = {}
++        for label, box in boxes.items():
++            if not visual.valid_px(box, im.size):
++                raise ValueError('Invalid diagnostic crop')
++            feat, data = query_features(parent, im, box)
++            query.append(feat)
++            parts[label] = dict(box=box, crop_sha256=digest(data),
++                                quality=body.crop_quality(data, box, others), ranking=None)
++            images[f"C{c['index']:04d}_{label}.png"] = data
++        drafts.append((c, parts, wheel))
++    refs, sources, excluded = eligible_bank(bank, query)
++    desc = [(r, curator.coarse(r['image'])) for r in refs]
++    compiled = rank.prepare(refs) if refs else []
++    result = []
++    for c, parts, wheel in drafts:
++        i = c['index']
++        for label, view in parts.items():
++            if view['quality']['ranking_allowed']:
++                data = images[f'C{i:04d}_{label}.png']
++                view['ranking'] = rank_crop(im.crop(tuple(view['box'])), data, desc, compiled, parent['parent_sha256'], pages, sources)
++        text = retry_rows.get(i, c['name_review'])
++        result.append(dict(index=i, baseline_review=copy.deepcopy(c['name_review']),
++                           retry_review=retry_rows.get(i), variant_options=copy.deepcopy(c['variant_options']),
++                           views=parts, wheel_proposal=wheel,
++                           comparison=summarize(parts, text['candidates'], text['preferred_review_name']),
++                           confirmed=False))
++    known, fps = curator.development_fingerprints()
++    development = digest(raw) in known or any((a^b).bit_count()<=5 for a in parent['parent_fingerprints'] for b in fps)
++    report = dict(schema=SCHEMA, code_sha256=curator.code_anchor(), source_sha256=digest(raw),
++                  assignment_sha256=assignment_hash, retry_sha256=retry_hash,
++                  bank_sha256=bank_hash, index_sha256=curator.INDEX_SHA,
++                  geometry_engine=geometry_engine, wheel_engine=wheel_engine,
++                  source_group=source_group, source_uri=source_uri, geometry=geo,
++                  bank_reviewed_eligible=sum(d['reference_eligible'] for _,d,_ in bank),
++                  bank_excluded_related=excluded, bank_available=len(refs),
++                  bank_model_count=len({r['variant'] for r in refs}), rows=result,
++                  status='diagnostic_only' if refs else 'no_eligible_references',
++                  known_or_near_development=development, independence_verified=False,
++                  physical_geometry_verified=False, automatic_name_promotions=0,
++                  accuracy_measured=False, **FLAGS)
++    return report, images
++
++
++def run(root, photo, assignment_path, assignment_hash, index, bank_folder, bank_hash, out, **kw):
++    report, images = build(root, read_input(photo), flow.external_json(assignment_path), assignment_hash,
++                           index, bank_folder, bank_hash, **kw)
++    folder = flow.new_dir(root, out)
++    for name, data in images.items():
++        flow.write_blob(folder/name, data)
++    write_new(folder/'curated_photo_review.json', report)
++    return dict(report=str(folder/'curated_photo_review.json'), report_sha256=flow.sha(report),
++                crops=len(images), cards=len(report['rows']), **FLAGS)
++
++
++def main(argv=None):
++    p = argparse.ArgumentParser(description=__doc__)
++    for name in ('root','photo','assignment','assignment_hash','index','bank_folder','bank_hash','out'):
++        p.add_argument(name)
++    p.add_argument('--source-group', required=True)
++    p.add_argument('--source-uri', required=True)
++    p.add_argument('--geometry-engine', choices=visual.ENGINES, required=True)
++    p.add_argument('--wheel-engine', choices=body.WHEEL_ENGINES, required=True)
++    p.add_argument('--retry-report')
++    p.add_argument('--retry-hash')
++    a = p.parse_args(argv)
++    print(json.dumps(run(a.root,a.photo,a.assignment,a.assignment_hash,a.index,a.bank_folder,a.bank_hash,a.out,
++                         source_group=a.source_group,source_uri=a.source_uri,geometry_engine=a.geometry_engine,
++                         wheel_engine=a.wheel_engine,retry_report=flow.external_json(a.retry_report) if a.retry_report else None,
++                         retry_hash=a.retry_hash), ensure_ascii=False))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/test_curated_photo_review_v709.py b/tests/test_curated_photo_review_v709.py
+new file mode 100644
+index 0000000..6a97cde
+--- /dev/null
++++ b/tests/test_curated_photo_review_v709.py
+@@ -0,0 +1,170 @@
++"""CZ9 R5 tests: real previous evidence and synthetic reference fixtures, no accuracy claim."""
++import copy
++import json
++import os
++import tempfile
++import unittest
++from pathlib import Path
++from PIL import Image
++from jarvis_hw import curated_photo_review_v709 as r
++from jarvis_hw import photo_recognition_v705 as p
++from test_reference_curation_v709 import fixture
++
++ROOT = Path(__file__).resolve().parents[2]
++INDEX = Path(os.environ.get('HW_CURATION_INDEX', str(ROOT/'catalog_index.json')))
++PHOTO = Path(os.environ.get('HW_V705_PHOTO',str(ROOT/'ZDJECIE_TESTOWE'/'collection_01.webp')))
++E = Path(os.environ.get('HW_V705_EVIDENCE',str(ROOT/'DOWODY_M1_V424')))
++ANCHOR = '806297fa6e837c923206bfdeba28b4c581bd54ad3865ee3d63b6d5bc2c90bfb2'
++
++
++def view(pid, name, sha, status='provisional'):
++    return dict(crop_sha256=sha, ranking=dict(status=status, visual=[dict(page_id=pid,name=name)]))
++
++
++class Fusion(unittest.TestCase):
++    def test_conflict_and_agreement(self):
++        v = {'base':view('1','Toyota Supra','a'), 'wide':view('1','Toyota Supra','b')}
++        self.assertEqual(r.summarize(v,['Toyota Supra'],'Toyota Supra')['state'],'consistent_with_ocr_name')
++        self.assertEqual(r.summarize(v,['Dodge Charger'],'Dodge Charger')['state'],'conflict_with_ocr')
++        self.assertEqual(r.summarize(v,[],None)['state'],'visual_only_review')
++        v['wide']['ranking']['visual'][0]['page_id']='2'
++        self.assertEqual(r.summarize(v,['Toyota Supra'],None)['state'],'visual_views_disagree')
++        # same display name, different catalog pages remain separate.
++        self.assertEqual(r.summarize(v,[],None)['leader_page_ids'],['1','2'])
++    def test_weak_and_duplicate_views(self):
++        a=view('1','Model','a')
++        self.assertEqual(r.summarize({'a':a,'b':copy.deepcopy(a)},[],None)['state'],'single_distinct_view')
++        b=view('1','Model','b','weak')
++        self.assertEqual(r.summarize({'a':a,'b':b},[],None)['state'],'weak_or_ambiguous')
++        self.assertFalse(r.summarize({'a':a,'b':b},[],None)['independent_votes'])
++        self.assertFalse(r.summarize({'a':a,'b':b},[],None)['visual_name_promoted'])
++    def test_no_candidates(self):
++        self.assertEqual(r.summarize({'a':{'ranking':None}},[],None)['state'],'no_visual_candidate')
++    def test_transitive_exclusion(self):
++        def row(group,uri,sha,fp):
++            return dict(manifest=dict(source_group=group,source_uri=uri),sha256=sha,parent_sha256=sha,
++                        pixel_sha256=sha,parent_pixel_sha256=sha,fingerprints=[fp],parent_fingerprints=[fp])
++        a=row('A','a','a',0)
++        b=row('A','b','b',2**64-1)
++        q=row('Q','b','q',0xAAAAAAAAAAAAAAAA)
++        c=row('C','c','c',0x5555555555555555)
++        yes=dict(reference_eligible=True,decision=dict(page_id='p'))
++        no=dict(reference_eligible=False)
++        records,groups,excluded=r.eligible_bank([(a,yes,b'a'),(b,no,b'b'),(c,yes,b'c')],[q])
++        self.assertEqual(excluded,1);self.assertEqual([x['sha256'] for x in records],['c'])
++    def test_quality_overlap_block(self):
++        data=fixture(1);im=r.curator.image(data)
++        q=r.body.crop_quality(data,[0,0,*im.size],[dict(index=2,pixel_box=[120,0,*im.size])])
++        self.assertFalse(q['ranking_allowed'])
++        self.assertIn('other_card_overlap',q['issues'])
++
++
++@unittest.skipUnless(PHOTO.is_file() and E.is_dir() and INDEX.is_file(),'Explicit pilot inputs missing')
++class Replay(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        d,h=p.replay_desk(E,PHOTO,ANCHOR)
++        cls.a,_=p.build(d,h,PHOTO,ROOT/r.retry.CAT,ROOT/r.retry.REFS)
++        cls.raw=PHOTO.read_bytes();cls.h=r.flow.sha(cls.a)
++        cls.temp=tempfile.TemporaryDirectory();cls.folder=Path(cls.temp.name)
++        cls.source=cls.folder/'source';cls.source.mkdir()
++        _, pages=r.curator.catalog(INDEX)
++        cls.pids=[pid for pid,v in pages.items() if v['scope']=='eligible'][:3]
++        manifest=[]
++        for i,pid in enumerate(cls.pids):
++            name=f'fixture{i}.png';(cls.source/name).write_bytes(fixture(100+i))
++            manifest.append(dict(file=name,source_kind='operator_photo',source_uri=f'fixture:{i}',
++                                 source_group=f'fixture group {i}',author='synthetic test',
++                                 rights_basis='operator_permission',rights_evidence='generated test fixture',
++                                 candidate_page_ids=[pid],crop_box=None,expected_parent_sha256=None))
++        cls.bank=cls.folder/'bank'
++        receipt=r.curator.prepare(ROOT,INDEX,cls.source,manifest,'bank',cls.bank)
++        prepared=r.flow.local_json(cls.bank/'prepared.json');dec=r.curator.template(prepared)
++        for i,x in enumerate(dec['decisions']):
++            x.update(reviewer='synthetic test',note='fixture only',rights_reviewed=True,rights_note='generated',
++                     model_reviewed=True,page_id=cls.pids[i],model_note='fixture label')
++        cls.bank_hash=r.curator.seal(ROOT,INDEX,cls.bank,receipt['prepared_sha256'],dec)['sealed_sha256']
++        cls.kw=dict(source_group='development replay',source_uri='preserved collection photo',
++                    geometry_engine='scipy_reconstruction',wheel_engine='disabled')
++        cls.before=copy.deepcopy(cls.a)
++        cls.report,cls.images=r.build(ROOT,cls.raw,cls.a,cls.h,INDEX,cls.bank,cls.bank_hash,**cls.kw)
++    @classmethod
++    def tearDownClass(cls):
++        cls.temp.cleanup()
++    def test_real_replay_and_ranking(self):
++        x=self.report
++        self.assertEqual(self.a,self.before)
++        self.assertEqual(len(x['rows']),9)
++        self.assertEqual(sum(c['baseline_review']['preferred_review_name'] is not None for c in x['rows']),4)
++        self.assertEqual(x['bank_reviewed_eligible'],3)
++        self.assertEqual(x['bank_available'],3)
++        self.assertTrue(x['known_or_near_development']);self.assertFalse(x['accuracy_measured'])
++        self.assertFalse(x['independence_verified'])
++        self.assertEqual(x['automatic_name_promotions'],0)
++        self.assertTrue(all(x[k] is False for k in r.FLAGS))
++        ranked=0
++        for c,row in zip(self.a['cards'],x['rows']):
++            self.assertEqual(c['name_review'],row['baseline_review'])
++            self.assertEqual(c['variant_options'],row['variant_options'])
++            self.assertFalse(row['confirmed'])
++            for label,v in row['views'].items():
++                name=f"C{row['index']:04d}_{label}.png"
++                self.assertEqual(r.digest(self.images[name]),v['crop_sha256'])
++                if v['ranking']:
++                    for key in ('visual','coarse'):
++                        self.assertTrue(all(q['page_id'] in self.pids for q in v['ranking'][key]))
++                    ranked+=bool(v['ranking']['visual'])
++                else:self.assertFalse(v['quality']['ranking_allowed'])
++        self.assertGreater(ranked,0)
++        self.assertEqual(len(self.images),18)
++        print('R5_REPLAY',len(x['rows']),'cards',len(self.images),'crops',ranked,'ranked, synthetic references only')
++    def test_group_exclusion_real(self):
++        kw=dict(self.kw,source_group='fixture group 0')
++        result,_=r.build(ROOT,self.raw,self.a,self.h,INDEX,self.bank,self.bank_hash,**kw)
++        self.assertGreaterEqual(result['bank_excluded_related'],1)
++        self.assertLess(result['bank_available'],self.report['bank_available'])
++        self.assertFalse(any(q['page_id']==self.pids[0] for row in result['rows'] for v in row['views'].values()
++                             if v['ranking'] for key in ('visual','coarse') for q in v['ranking'][key]))
++    def test_empty_bank_and_development_status(self):
++        folder=self.folder/'empty'
++        rec=r.curator.prepare(ROOT,INDEX,self.source,[],'bank',folder)
++        prepared=r.flow.local_json(folder/'prepared.json')
++        h=r.curator.seal(ROOT,INDEX,folder,rec['prepared_sha256'],r.curator.template(prepared))['sealed_sha256']
++        result,_=r.build(ROOT,self.raw,self.a,self.h,INDEX,folder,h,**self.kw)
++        self.assertEqual(result['bank_available'],0)
++        self.assertEqual(result['status'],'no_eligible_references')
++        self.assertTrue(all(x['comparison']['state']=='no_visual_candidate' for x in result['rows']))
++    def test_tamper_assignment_and_bank(self):
++        with self.assertRaises(ValueError):
++            r.build(ROOT,self.raw,self.a,'0'*64,INDEX,self.bank,self.bank_hash,**self.kw)
++        with self.assertRaises(ValueError):
++            r.build(ROOT,self.raw,self.a,self.h,INDEX,self.bank,'0'*64,**self.kw)
++        a=copy.deepcopy(self.a);a['catalog_sha256']='0'*64
++        with self.assertRaises(ValueError):
++            r.build(ROOT,self.raw,a,r.flow.sha(a),INDEX,self.bank,self.bank_hash,**self.kw)
++    def test_retry_anchor_and_baseline_preservation(self):
++        rows=[]
++        for c in self.a['cards']:
++            old=c['name_review']
++            rows.append(dict(index=c['index'],baseline_review=old,retry_review=dict(candidates=[],preferred_review_name=None),
++                             candidates=sorted(set(old['candidates'])),preferred_review_name=old['preferred_review_name'],
++                             variant_options=c['variant_options'],confirmed=False))
++        rep=dict(schema=r.retry.SCHEMA,source_sha256=self.a['source_sha256'],assignment_sha256=self.h,
++                 rows=rows,confirmed=False,**r.FLAGS)
++        self.assertEqual(len(r.checked_retry(rep,r.flow.sha(rep),self.a,self.h)),9)
++        with self.assertRaises(ValueError):r.checked_retry(rep,'0'*64,self.a,self.h)
++        rep=copy.deepcopy(rep);rep['rows'][0]['preferred_review_name']='invented'
++        with self.assertRaises(ValueError):r.checked_retry(rep,r.flow.sha(rep),self.a,self.h)
++    def test_output_guard_and_receipt(self):
++        path=self.folder/'assignment.json';path.write_text(json.dumps(self.a))
++        out=self.folder/'report'
++        rec=r.run(ROOT,PHOTO,path,self.h,INDEX,self.bank,self.bank_hash,out,**self.kw)
++        actual=r.flow.local_json(out/'curated_photo_review.json')
++        self.assertEqual(r.flow.sha(actual),rec['report_sha256'])
++        self.assertEqual(actual,self.report)
++        self.assertEqual(len(list(out.glob('*.png'))),18)
++        with self.assertRaises(FileExistsError):
++            r.run(ROOT,PHOTO,path,self.h,INDEX,self.bank,self.bank_hash,out,**self.kw)
++
++
++if __name__=='__main__':unittest.main()

@@ -1,0 +1,550 @@
+From 3cac0466b7063d736f1db0a18b2f428fc48e2533 Mon Sep 17 00:00:00 2001
+From: JOANNA CZ9 <joanna@local.invalid>
+Date: Fri, 18 Dec 2026 09:33:38 +0100
+Subject: [PATCH] CZ9 V709 reconstruct conservative OCR retry and blind
+ physical reference gate
+
+---
+ jarvis_hw/photo_retry_v709.py  | 371 +++++++++++++++++++++++++++++++++
+ tests/test_photo_retry_v709.py | 151 ++++++++++++++
+ 2 files changed, 522 insertions(+)
+ create mode 100644 jarvis_hw/photo_retry_v709.py
+ create mode 100644 tests/test_photo_retry_v709.py
+
+diff --git a/jarvis_hw/photo_retry_v709.py b/jarvis_hw/photo_retry_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..38aa6dfe560ddf955ed3aa849f82b3e9c08cac8c
+--- /dev/null
++++ b/jarvis_hw/photo_retry_v709.py
+@@ -0,0 +1,371 @@
++"""V709 CZ9 reconstruction R1, not the historical original.
++Conservative targeted OCR retry, frozen physical-reference gate, no production writes.
++"""
++import argparse
++import base64
++import copy
++import csv
++import io
++import json
++import math
++import platform
++import subprocess
++from pathlib import Path
++from PIL import Image, ImageFilter, ImageOps
++from . import apple_auto_v414 as auto, apple_photo_flow_v424 as flow
++from . import photo_recognition_v705 as p705, apple_review_v399 as apple
++from . import holdout_protocol_v110 as holdout, apple_holdout_v409 as old
++from .evidence import FLAGS, box_valid
++from .rank import Catalog
++from .transfer import hash_ok, write_new
++from .workflow import digest, read_input
++from .monitor_config_v140 import private_dir
++
++SCHEMA = 'jarvis-photo-retry-v709-cz9-r1'
++DEV_HASH = '8d6dbfd79e89ddd2b21a982d86c5176914172c00da83b58ae8dfaddc6770895f'
++DEV_FPS = (12806461309620068768,6938192343563316688,18031272002860507762,17315013771502643704)
++SWIFT_HASH = 'ccf587e16e64d5291c90f4fe5e67ef0e80dcd43f44b5e9ea0da59a85cd2ab8e9'
++CAT = 'KATALOGI/JARVIS_HOT_WHEELS_KATALOG_1_64_V26.zip'
++REFS = 'JARVIS_HOT_WHEELS_RESEARCH_V24_PREVIEW/examples/real_photos/variant_references.json'
++
++def checked_assignment(a, expected, raw):
++    if not hash_ok(expected) or flow.sha(a)!=expected or a.get('schema')!='jarvis-card-assignment-v706':
++        raise ValueError('Assignment anchor mismatch')
++    if any(a.get(k) is not False for k in FLAGS) or a.get('physical_geometry_verified') is not False:
++        raise ValueError('Unsafe assignment flags')
++    im,orientation=p705.image_info(raw)
++    w,h=im.size
++    if (digest(raw)!=a['source_sha256'] or a['size']!=[w,h] or
++            a['exif_orientation']!=orientation or a['coordinate_space']!='exif_transposed_top_left'):
++        raise ValueError('Assignment source or coordinates mismatch')
++    cards=a['cards']
++    if not isinstance(cards,list) or len(cards)>100:raise ValueError('Card limit')
++    seen=set()
++    for c in cards:
++        idx=c['index']; box=c['pixel_box']; norm=c['box']; q=c['name_review']
++        if type(idx) is not int or idx<=0 or idx in seen:raise ValueError('Card index')
++        seen.add(idx)
++        if not (len(box)==4 and all(type(v) is int for v in box) and
++                0<=box[0]<box[2]<=w and 0<=box[1]<box[3]<=h and box_valid(norm)):
++            raise ValueError('Card geometry')
++        if any(abs(x-y)>1e-8 for x,y in zip(norm,[box[0]/w,box[1]/h,box[2]/w,box[3]/h])):
++            raise ValueError('Coordinate mismatch')
++        if not isinstance(q['candidates'],list) or any(not isinstance(n,str) or not n for n in q['candidates']):
++            raise ValueError('Candidate names')
++        if q['preferred_review_name'] is not None and q['preferred_review_name'] not in q['candidates']:
++            raise ValueError('Unbound preferred name')
++        if any(x.get('variant_confirmed') is not False for x in c['variant_options']):
++            raise ValueError('Variant approval forbidden')
++    return im
++
++def reject_development(raw):
++    if digest(raw)==DEV_HASH or any((a^b).bit_count()<=5 for a in holdout.fingerprints(raw) for b in DEV_FPS):
++        raise ValueError('Known or similar CZ9 development photo')
++
++def profile_plan(a,expected,raw):
++    im=checked_assignment(a,expected,raw)
++    rows=[]; total=0
++    for c in a['cards']:
++        if c['name_review']['preferred_review_name'] is not None:continue
++        l,t,r,b=c['pixel_box']
++        # Profiles preserve their exact top-left coordinate frame, no unknown resize or rotation.
++        for profile,box in [('gray',[l,t,r,b]),('sharp',[l,t,r,b]),('lower',[l,t+(b-t)//2,r,b])]:
++            image=ImageOps.grayscale(im.crop(tuple(box)))
++            if min(image.size)<12:continue
++            if profile=='sharp':
++                image=ImageOps.autocontrast(image).filter(ImageFilter.UnsharpMask(radius=2,percent=150,threshold=3))
++            total+=image.width*image.height
++            if total>48_000_000:raise ValueError('Retry pixel budget')
++            buf=io.BytesIO();image.save(buf,'PNG');data=buf.getvalue()
++            row=dict(id=f'C{c["index"]:04d}_{profile}',card_index=c['index'],profile=profile,
++                     box=box,size=list(image.size),image_sha256=digest(data))
++            rows.append((row,data))
++    return rows
++
++def project(line,row,size):
++    b=line.get('box');text=line.get('text');confidence=line.get('confidence')
++    if not box_valid(b) or not isinstance(text,str) or not 1<=len(text)<=1000 or not text.strip():
++        raise ValueError('Invalid OCR line')
++    if type(confidence) not in (int,float) or not math.isfinite(confidence) or not 0<=confidence<=1:
++        raise ValueError('Invalid OCR confidence')
++    l,t,r,d=row['box'];w,h=size
++    return dict(text=text,confidence=confidence,box=[(l+b[0]*(r-l))/w,(t+b[1]*(d-t))/h,
++                                                  (l+b[2]*(r-l))/w,(t+b[3]*(d-t))/h],
++                native_box=list(b),tile=row['id'])
++
++def tesseract_lines(path):
++    """Actual Tesseract TSV, group words by physical line; no supplied data counted as native."""
++    with Image.open(path) as im:w,h=im.size
++    result=subprocess.run(['tesseract',str(path),'stdout','-l','eng','--psm','11','tsv'],
++                          capture_output=True,check=True,timeout=60)
++    if len(result.stdout)>2_000_000:raise ValueError('Tesseract output limit')
++    groups={}
++    for x in csv.DictReader(io.StringIO(result.stdout.decode('utf-8')),delimiter='\t'):
++        if x['level']!='5' or not x['text'].strip():continue
++        conf=float(x['conf'])
++        if not 0<=conf<=100:continue
++        l,t,ww,hh=(int(x[k]) for k in ('left','top','width','height'))
++        if not (0<=l<l+ww<=w and 0<=t<t+hh<=h):raise ValueError('Invalid TSV geometry')
++        key=tuple(x[k] for k in ('page_num','block_num','par_num','line_num'))
++        groups.setdefault(key,[]).append((l,t,l+ww,t+hh,conf/100,x['text']))
++    return [dict(text=' '.join(x[5] for x in words),confidence=min(x[4] for x in words),
++                 box=[min(x[0] for x in words)/w,min(x[1] for x in words)/h,
++                      max(x[2] for x in words)/w,max(x[3] for x in words)/h])
++            for words in groups.values()]
++
++def run_engine(root,paths,engine):
++    if engine=='tesseract':
++        return [dict(file=f.name,lines=tesseract_lines(f)) for f in paths]
++    if engine!='apple':raise ValueError('Explicit Apple or Tesseract engine required')
++    if platform.system()!='Darwin' or platform.machine()!='arm64':
++        raise RuntimeError('Native Apple Silicon macOS required; no fallback')
++    swift=Path(root)/auto.SWIFT
++    if digest(read_input(swift))!=SWIFT_HASH:raise ValueError('Swift runner mismatch')
++    result=[]
++    for i in range(0,len(paths),20):
++        r=subprocess.run(['/usr/bin/swift',str(swift),*map(str,paths[i:i+20])],
++                         capture_output=True,check=True,timeout=300)
++        if len(r.stdout)>10_000_000:raise ValueError('Apple OCR output limit')
++        entries=json.loads(r.stdout)
++        if not isinstance(entries,list):raise ValueError('Apple OCR result')
++        result.extend(entries)
++    return result
++
++def reconcile(a,expected,raw,rows,reads,catalog):
++    checked_assignment(a,expected,raw)
++    if digest(read_input(catalog))!=a['catalog_sha256']:raise ValueError('Catalog anchor mismatch')
++    regenerated=[row for row,_ in profile_plan(a,expected,raw)]
++    if rows!=regenerated:raise ValueError('Profile plan mismatch')
++    by_file={r['id']+'.png':r for r in rows}
++    if not isinstance(reads,list) or len(reads)!=len(by_file):raise ValueError('Incomplete retry')
++    grouped={c['index']:[] for c in a['cards']}; rejected=[]; seen=set()
++    for result in reads:
++        if (not isinstance(result,dict) or result.get('file') not in by_file or
++                result['file'] in seen or result.get('error') not in (None,'')):
++            raise ValueError('Missing, duplicate or failed retry image')
++        seen.add(result['file']);row=by_file[result['file']];lines=result.get('lines')
++        if not isinstance(lines,list) or len(lines)>1000:raise ValueError('Line limit')
++        for i,line in enumerate(lines):
++            item=project(line,row,a['size']);item['id']=f'RETRY:{row["id"]}:{i}'
++            card,reason=p705.locate(item['box'],a['cards'])
++            if card is None or a['cards'][card]['index']!=row['card_index']:
++                rejected.append(dict(item,reason=reason if card is None else 'competing_card'))
++            else:grouped[row['card_index']].append(item)
++    index=apple.Index(Catalog(catalog));results=[]
++    for c in a['cards']:
++        baseline=copy.deepcopy(c['name_review'])
++        items=grouped[c['index']]
++        review=p705.apple_names(dict(observations=items),index)
++        # Exact new text may add an unconfirmed suggestion only if it does not conflict.
++        oldnames=set(baseline['candidates']);newnames=set(review['candidates'])
++        proposed=review['preferred_review_name']
++        preferred=baseline['preferred_review_name']
++        if preferred is None and proposed and (not oldnames or oldnames=={proposed}):
++            preferred=proposed
++        results.append(dict(index=c['index'],baseline_review=baseline,retry_review=review,
++                            observations=items,preferred_review_name=preferred,
++                            candidates=sorted(oldnames|newnames),variant_options=copy.deepcopy(c['variant_options']),
++                            newly_preferred=baseline['preferred_review_name'] is None and preferred is not None,
++                            confirmed=False))
++    return dict(schema=SCHEMA,assignment_sha256=expected,source_sha256=digest(raw),
++                rows=results,unassigned=rejected,raw_line_count=sum(len(x['lines']) for x in reads),
++                confirmed=False,**FLAGS)
++
++def retry(root,photo,a,expected,out,*,engine):
++    if engine not in ('apple','tesseract'):raise ValueError('Explicit Apple or Tesseract engine required')
++    if engine=='apple' and (platform.system()!='Darwin' or platform.machine()!='arm64'):
++        raise RuntimeError('Native Apple Silicon macOS required; no fallback')
++    raw=read_input(photo); jobs=profile_plan(a,expected,raw)
++    out=flow.new_dir(root,out);rows=[];paths=[]
++    for row,data in jobs:
++        path=out/(row['id']+'.png');flow.write_blob(path,data);paths.append(path);rows.append(row)
++    write_new(out/'plan.json',dict(schema=SCHEMA,assignment_sha256=expected,rows=rows,**FLAGS))
++    reads=run_engine(root,paths,engine) if paths else []
++    # Verify original profiles were not modified by the runner.
++    for row,path in zip(rows,paths):
++        if digest(read_input(path))!=row['image_sha256']:raise ValueError('Retry image changed')
++    write_new(out/'raw.json',reads)
++    report=reconcile(a,expected,raw,rows,reads,Path(root)/CAT)
++    report.update(engine=engine,executed=bool(paths),native_runner_claim=engine=='apple' and bool(paths),
++                  native_origin_attested=False,independence_verified=False)
++    write_new(out/'retry_review.json',report)
++    return report
++
++def physical_reference(raw,ref):
++    im,_=p705.image_info(raw)
++    if (not isinstance(ref,dict) or ref.get('schema')!='jarvis-physical-ref-v709-cz9-r1' or
++            ref.get('source_sha256')!=digest(raw) or ref.get('size')!=list(im.size) or
++            ref.get('kind')!='independent_unverified' or ref.get('reviewed_all') is not True):
++        raise ValueError('Physical reference/source mismatch')
++    if not isinstance(ref.get('reviewer'),str) or not 1<=len(ref['reviewer'].strip())<=200:raise ValueError('Reviewer required')
++    rows=ref.get('regions')
++    if not isinstance(rows,list) or not 1<=len(rows)<=500:raise ValueError('Reference region limit')
++    ids=set()
++    for r in rows:
++        if not isinstance(r,dict) or set(r)!={'id','name','box'}:raise ValueError('Reference region schema')
++        ident=r.get('id');name=r.get('name')
++        if not isinstance(ident,str) or not 1<=len(ident.strip())<=200 or ident in ids or not box_valid(r.get('box')):
++            raise ValueError('Invalid reference box or ID')
++        if name is not None and (not isinstance(name,str) or not 1<=len(name.strip())<=200):
++            raise ValueError('Invalid reference name')
++        ids.add(ident)
++    if any(auto.iou(x['box'],y['box'])>=.9 for i,x in enumerate(rows) for y in rows[i+1:]):
++        raise ValueError('Duplicate physical reference')
++    return rows
++
++def score(a,expected,raw,report,ref,reference_hash):
++    checked_assignment(a,expected,raw)
++    if flow.sha(ref)!=reference_hash or report.get('assignment_sha256')!=expected or report.get('source_sha256')!=digest(raw) or report.get('schema')!=SCHEMA or report.get('confirmed') is not False:
++        raise ValueError('Evaluation anchor mismatch')
++    refs=physical_reference(raw,ref);cards=a['cards'];rows={r['index']:r for r in report['rows']}
++    if len(rows)!=len(report['rows']) or set(rows)!={c['index'] for c in cards}:raise ValueError('Retry card coverage mismatch')
++    if any(report.get(k) is not False for k in FLAGS) or any(rows[c['index']]['baseline_review']!=c['name_review'] for c in cards):
++        raise ValueError('Unsafe or changed baseline')
++    for c in cards:
++        q=rows[c['index']]
++        if q.get('confirmed') is not False or q.get('variant_options')!=c['variant_options']:
++            raise ValueError('Changed confirmation or variants')
++        before=c['name_review']['preferred_review_name'];after=q['preferred_review_name']
++        if before is not None and after!=before:raise ValueError('Baseline name changed')
++        if after is not None and after not in q['candidates']:raise ValueError('Unbound retry name')
++    # Deterministic maximum cardinality pairing using geometry alone, independent of names.
++    edges={i:sorted(((-auto.iou(c['box'],r['box']),j) for j,r in enumerate(refs)
++                      if auto.iou(c['box'],r['box'])>=.5)) for i,c in enumerate(cards)}
++    paired={}
++    def visit(i,seen):
++        for _,j in edges[i]:
++            if j in seen:continue
++            seen.add(j)
++            if j not in paired or visit(paired[j],seen):paired[j]=i;return True
++        return False
++    for i in sorted(edges,key=lambda i:(len(edges[i]),i)):visit(i,set())
++    details=[]
++    for j,r in enumerate(refs):
++        c=cards[paired[j]] if j in paired else None
++        before=c['name_review']['preferred_review_name'] if c else None
++        after=rows[c['index']]['preferred_review_name'] if c else None
++        def status(name):
++            if r['name'] is None:return 'unknown_reference'
++            if c is None:return 'missed_detection'
++            if name is None:return 'unresolved'
++            return 'correct' if old.equal_name(name,r['name']) else 'wrong'
++        details.append(dict(reference_id=r['id'],card_index=c['index'] if c else None,
++                            expected=r['name'],before=before,after=after,
++                            before_status=status(before),after_status=status(after)))
++    metrics={stage:{k:sum(d[stage+'_status']==k for d in details) for k in
++                    ('correct','wrong','unresolved','missed_detection','unknown_reference')}
++             for stage in ('before','after')}
++    return dict(schema=SCHEMA,reference_sha256=reference_hash,assignment_sha256=expected,
++                metrics=metrics,details=details,unmatched_cards=len(cards)-len(paired),
++                geometry_iou_threshold=.5,independence_verified=False,**FLAGS)
++
++def reference_panel(im,template):
++    preview=im.copy();preview.thumbnail((1600,1600))
++    buf=io.BytesIO();preview.convert('RGB').save(buf,'JPEG',quality=90)
++    uri='data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode('ascii')
++    page='''<!doctype html><html lang="pl"><meta charset="utf-8">
++<title>Niezależna referencja opakowań V709</title>
++<style>body{font:16px system-ui;max-width:1100px;margin:24px auto;padding:0 12px}
++#image{position:relative;display:inline-block;max-width:100%;line-height:0}
++img{max-width:100%;height:auto;cursor:crosshair}.box{position:absolute;border:2px solid #10ea9b;box-sizing:border-box;pointer-events:none;color:#fff;text-shadow:1px 1px #000;line-height:1.2}
++input,button{font:inherit;margin:5px;padding:8px}#msg{min-height:1.5em}</style>
++<h1>Ręczna referencja opakowań</h1>
++<p>Zaznacz dwa przeciwległe rogi każdego opakowania. Wpisz nazwę modelu przed zaznaczeniem; jeśli nie znasz nazwy, pozostaw puste pole. Wyznacz wszystkie opakowania bez oglądania sugestii OCR.</p>
++<label>Osoba sprawdzająca <input id="reviewer"></label><br>
++<label>Nazwa modelu <input id="name" maxlength="200"></label><button id="undo">Cofnij</button>
++<p id="msg" role="status">Zaznacz pierwszy róg.</p>
++<div id="image"><img id="photo" src="__PHOTO__" alt="Zdjęcie do ręcznej anotacji"></div>
++<ol id="list"></ol><label><input id="all" type="checkbox"> Sprawdziłem całe zdjęcie.</label>
++<button id="save">Zapisz referencję JSON</button>
++<script>
++const ref=__TEMPLATE__, img=document.getElementById('photo'), wrap=document.getElementById('image'), msg=document.getElementById('msg'), name=document.getElementById('name');
++let first=null;
++function redraw(){
++  wrap.querySelectorAll('.box').forEach(e=>e.remove());
++  document.getElementById('list').replaceChildren();
++  for(const item of ref.regions){
++    const [l,t,r,b]=item.box, e=document.createElement('span');
++    e.className='box';Object.assign(e.style,{left:(100*l)+'%',top:(100*t)+'%',width:(100*(r-l))+'%',height:(100*(b-t))+'%'});
++    e.textContent=item.id;wrap.append(e);
++    const li=document.createElement('li');li.textContent=item.id+': '+(item.name||'nieznana nazwa');document.getElementById('list').append(li);
++  }
++  msg.textContent='Opakowania: '+ref.regions.length+'. Zaznacz pierwszy róg.';
++}
++img.addEventListener('click',e=>{
++  const q=img.getBoundingClientRect(), clamp=x=>Math.max(0,Math.min(1,x)), point=[clamp((e.clientX-q.left)/q.width),clamp((e.clientY-q.top)/q.height)];
++  if(!first){first=point;msg.textContent='Zaznacz drugi róg.';return;}
++  const box=[Math.min(first[0],point[0]),Math.min(first[1],point[1]),Math.max(first[0],point[0]),Math.max(first[1],point[1])];first=null;
++  if(box[2]-box[0]<.001||box[3]-box[1]<.001||ref.regions.length>=500){msg.textContent='Nieprawidłowy prostokąt lub limit.';return;}
++  ref.regions.push({id:'R'+(ref.regions.length+1),name:name.value.trim()||null,box});name.value='';redraw();
++});
++document.getElementById('undo').onclick=()=>{if(first)first=null;else ref.regions.pop();redraw();};
++document.getElementById('save').onclick=()=>{
++  ref.reviewer=document.getElementById('reviewer').value.trim();ref.reviewed_all=document.getElementById('all').checked;
++  if(first||!ref.reviewer||!ref.reviewed_all||!ref.regions.length){msg.textContent='Uzupełnij referencję i potwierdź przegląd.';return;}
++  const link=document.createElement('a'), url=URL.createObjectURL(new Blob([JSON.stringify(ref,null,2)],{type:'application/json'}));
++  link.href=url;link.download='physical_reference.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
++};
++</script></html>'''
++    return page.replace('__PHOTO__',uri).replace('__TEMPLATE__',json.dumps(template,ensure_ascii=True)).encode('utf-8')
++
++def prepare_reference(root,photo,session):
++    raw=read_input(photo);reject_development(raw)
++    session=flow.new_dir(root,session)
++    prep=flow.prepare(root,photo,session/'prepared');ph=flow.sha(prep)
++    im,_=p705.image_info(raw)
++    template=dict(schema='jarvis-physical-ref-v709-cz9-r1',kind='independent_unverified',
++                  source_sha256=digest(raw),size=list(im.size),reviewed_all=False,reviewer='',regions=[])
++    write_new(session/'reference_template.json',template)
++    flow.write_blob(session/'physical_reference.html',reference_panel(im,template))
++    # No proposals are produced until a physical reference is sealed.
++    return dict(prepared_sha256=ph,reference_template=str(session/'reference_template.json'),panel=str(session/'physical_reference.html'),**FLAGS)
++
++def seal_reference(root,session,ph,ref):
++    session=private_dir(flow.external(root,session))
++    folder,r,p,m=flow.verify_prepared(root,session/'prepared',ph)
++    raw=flow.local_bytes(folder/'source.image');reject_development(raw);physical_reference(raw,ref)
++    seal=dict(schema=SCHEMA,prepared_sha256=ph,reference_sha256=flow.sha(ref),
++              source_sha256=digest(raw),independence_verified=False,**FLAGS)
++    write_new(session/'reference.json',ref);write_new(session/'seal.json',seal)
++    return dict(seal_sha256=flow.sha(seal),**FLAGS)
++
++def finish_reference(root,session,ph,seal_hash):
++    session=private_dir(flow.external(root,session))
++    folder,r,p,m=flow.verify_prepared(root,session/'prepared',ph)
++    raw=flow.local_bytes(folder/'source.image');reject_development(raw)
++    ref=flow.local_json(session/'reference.json');seal=flow.local_json(session/'seal.json')
++    physical_reference(raw,ref)
++    expected=dict(schema=SCHEMA,prepared_sha256=ph,reference_sha256=flow.sha(ref),
++                  source_sha256=digest(raw),independence_verified=False,**FLAGS)
++    if not hash_ok(seal_hash) or flow.sha(seal)!=seal_hash or seal!=expected:
++        raise ValueError('Physical reference seal mismatch')
++    if platform.system()!='Darwin' or platform.machine()!='arm64':
++        raise RuntimeError('Native Apple Silicon macOS required; no fallback')
++    rr=flow.finish(root,folder,ph,session/'result')
++    _,d=flow.verify(root,folder,ph,session/'result',flow.sha(rr))
++    a,_=p705.build(d,rr['desk_sha256'],folder/'source.image',Path(root)/CAT,Path(root)/REFS)
++    ah=flow.sha(a);write_new(session/'assignment.json',a)
++    review=retry(root,folder/'source.image',a,ah,session/'retry',engine='apple')
++    result=score(a,ah,raw,review,ref,seal['reference_sha256'])
++    write_new(session/'evaluation.json',result)
++    return dict(result_sha256=flow.sha(rr),evaluation_sha256=flow.sha(result),**FLAGS)
++
++def main(argv=None):
++    parser=argparse.ArgumentParser(description=__doc__);subs=parser.add_subparsers(dest='cmd',required=True)
++    r=subs.add_parser('replay');r.add_argument('root');r.add_argument('photo');r.add_argument('assignment');r.add_argument('assignment_hash');r.add_argument('out');r.add_argument('--engine',choices=['tesseract','apple'],required=True)
++    for cmd in ('prepare','seal','finish'):
++        q=subs.add_parser(cmd);q.add_argument('root')
++        if cmd=='prepare':q.add_argument('photo')
++        q.add_argument('session')
++        if cmd!='prepare':q.add_argument('prepared_hash')
++        if cmd=='seal':q.add_argument('reference')
++        if cmd=='finish':q.add_argument('seal_hash')
++    q=parser.parse_args(argv)
++    if q.cmd=='replay':
++        result=retry(q.root,q.photo,flow.external_json(q.assignment),q.assignment_hash,q.out,engine=q.engine)
++    elif q.cmd=='prepare':result=prepare_reference(q.root,q.photo,q.session)
++    elif q.cmd=='seal':result=seal_reference(q.root,q.session,q.prepared_hash,flow.external_json(q.reference))
++    else:result=finish_reference(q.root,q.session,q.prepared_hash,q.seal_hash)
++    print(json.dumps(result,ensure_ascii=False))
++
++if __name__=='__main__':main()
+diff --git a/tests/test_photo_retry_v709.py b/tests/test_photo_retry_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4a6d7f23ee8bd92d94df798f8fd56ecee49a2ca
+--- /dev/null
++++ b/tests/test_photo_retry_v709.py
+@@ -0,0 +1,151 @@
++"""CZ9 R1 regression and real development replay; fixtures are not physical evidence."""
++import copy
++import io
++import os
++import platform
++import random
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image
++from jarvis_hw import photo_retry_v709 as r
++from jarvis_hw import photo_recognition_v705 as p
++
++ROOT=Path(__file__).resolve().parents[2]
++E=Path(os.environ.get('HW_V705_EVIDENCE','/nonexistent'))
++PHOTO=Path(os.environ.get('HW_V705_PHOTO','/nonexistent'))
++ANCHOR='806297fa6e837c923206bfdeba28b4c581bd54ad3865ee3d63b6d5bc2c90bfb2'
++
++class Geometry(unittest.TestCase):
++    def test_projection(self):
++        row=dict(box=[20,30,80,90],id='tile')
++        line=dict(text='test',confidence=.9,box=[.1,.2,.9,.8])
++        self.assertEqual(r.project(line,row,[100,100])['box'],[.26,.42,.74,.78])
++    def test_invalid_line(self):
++        row=dict(box=[0,0,100,100],id='tile')
++        for line in (dict(text='x',confidence=float('nan'),box=[0,0,1,1]),dict(text='x',confidence=.9,box=[0,0,2,1]),dict(text=' ',confidence=.9,box=[0,0,1,1])):
++            with self.assertRaises(ValueError):r.project(line,row,[100,100])
++    def test_platform_gate(self):
++        with patch.object(platform,'system',return_value='Linux'):
++            with self.assertRaisesRegex(RuntimeError,'no fallback'):r.run_engine(ROOT,[],'apple')
++        with self.assertRaises(ValueError):r.run_engine(ROOT,[],'auto')
++
++@unittest.skipUnless(E.is_dir() and PHOTO.is_file(),'Explicit preserved development input required')
++class Replay(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        d,h=p.replay_desk(E,PHOTO,ANCHOR)
++        cls.a,_=p.build(d,h,PHOTO,ROOT/r.CAT,ROOT/r.REFS)
++        cls.h=r.flow.sha(cls.a);cls.raw=PHOTO.read_bytes()
++        cls.rows=[row for row,_ in r.profile_plan(cls.a,cls.h,cls.raw)]
++    def test_actual_plan(self):
++        self.assertEqual(len(self.a['cards']),9)
++        self.assertEqual(sum(c['name_review']['preferred_review_name'] is not None for c in self.a['cards']),4)
++        self.assertEqual(len(self.rows),15)
++        self.assertEqual(len(set(x['id'] for x in self.rows)),15)
++        for row in self.rows:
++            c=next(c for c in self.a['cards'] if c['index']==row['card_index'])
++            self.assertIsNone(c['name_review']['preferred_review_name'])
++            self.assertEqual(row['size'],[row['box'][2]-row['box'][0],row['box'][3]-row['box'][1]])
++    def test_tamper_assignment(self):
++        a=copy.deepcopy(self.a);a['cards'][0]['box'][0]+=.001
++        with self.assertRaises(ValueError):r.profile_plan(a,self.h,self.raw)
++        with self.assertRaises(ValueError):r.profile_plan(a,r.flow.sha(a),self.raw)
++    def test_wrong_photo(self):
++        b=io.BytesIO();Image.new('RGB',(100,100)).save(b,'PNG')
++        with self.assertRaises(ValueError):r.profile_plan(self.a,self.h,b.getvalue())
++    def test_flags(self):
++        a=copy.deepcopy(self.a);a['physical_geometry_verified']=True
++        with self.assertRaises(ValueError):r.profile_plan(a,r.flow.sha(a),self.raw)
++    def test_development_exclusion(self):
++        with self.assertRaises(ValueError):r.reject_development(self.raw)
++        buf=io.BytesIO();Image.open(PHOTO).save(buf,'PNG')
++        with self.assertRaises(ValueError):r.reject_development(buf.getvalue())
++    def empty_reads(self):return [dict(file=x['id']+'.png',lines=[]) for x in self.rows]
++    def reconcile(self,reads,rows=None):
++        return r.reconcile(self.a,self.h,self.raw,self.rows if rows is None else rows,reads,ROOT/r.CAT)
++    def test_missing_duplicate_and_failed(self):
++        reads=self.empty_reads()
++        for bad in (reads[:-1],reads[:-1]+[reads[0]], [dict(reads[0],error='failure')]+reads[1:]):
++            with self.assertRaises(ValueError):self.reconcile(bad)
++    def test_plan_changed(self):
++        rows=copy.deepcopy(self.rows);rows[0]['image_sha256']='0'*64
++        with self.assertRaises(ValueError):self.reconcile(self.empty_reads(),rows)
++    def test_empty_preserves_baseline(self):
++        report=self.reconcile(self.empty_reads())
++        for c,q in zip(self.a['cards'],report['rows']):
++            self.assertEqual(c['name_review'],q['baseline_review'])
++            self.assertEqual(c['name_review']['preferred_review_name'],q['preferred_review_name'])
++            self.assertEqual(c['variant_options'],q['variant_options'])
++            self.assertFalse(q['confirmed'])
++    def test_exact_fixture_suggestion_and_conflict(self):
++        reads=self.empty_reads()
++        for ix in ('C0006_gray','C0003_gray'):
++            i=next(i for i,row in enumerate(self.rows) if row['id']==ix)
++            reads[i]['lines']=[dict(text='Audi 90 quattro',confidence=.98,box=[.48,.48,.52,.52])]
++        result=self.reconcile(reads)
++        rows={q['index']:q for q in result['rows']}
++        self.assertEqual(rows[6]['preferred_review_name'],'Audi 90 quattro')
++        self.assertTrue(rows[6]['newly_preferred'])
++        self.assertFalse(rows[6]['confirmed'])
++        self.assertIsNone(rows[3]['preferred_review_name'])
++        self.assertIn('Mercedes-Benz 500 E',rows[3]['candidates'])
++        self.assertIn('Audi 90 quattro',rows[3]['candidates'])
++    def test_real_tesseract(self):
++        if not shutil.which('tesseract'):self.skipTest('Tesseract missing')
++        with tempfile.TemporaryDirectory() as td:
++            out=Path(td)/'retry'
++            result=r.retry(ROOT,PHOTO,self.a,self.h,out,engine='tesseract')
++            self.assertGreater(result['raw_line_count'],0)
++            self.assertEqual(result['raw_line_count'],len(result['unassigned'])+sum(len(x['observations']) for x in result['rows']))
++            self.assertEqual(len(list(out.glob('*.png'))),15)
++            self.assertFalse(result['native_origin_attested'])
++            for c,q in zip(self.a['cards'],result['rows']):
++                self.assertEqual(c['name_review'],q['baseline_review'])
++                self.assertEqual(c['variant_options'],q['variant_options'])
++                if c['name_review']['preferred_review_name']:
++                    self.assertEqual(c['name_review']['preferred_review_name'],q['preferred_review_name'])
++            print('DEVELOPMENT_REPLAY',result['raw_line_count'],'lines,',len(result['unassigned']),'unassigned,',sum(q['newly_preferred'] for q in result['rows']),'new unconfirmed suggestions')
++    def reference(self):
++        return dict(schema='jarvis-physical-ref-v709-cz9-r1',kind='independent_unverified',source_sha256=r.digest(self.raw),size=self.a['size'],reviewed_all=True,reviewer='test fixture',regions=[dict(id=str(c['index']),box=c['box'],name=c['name_review']['preferred_review_name']) for c in self.a['cards']])
++    def test_scores_one_to_one(self):
++        ref=self.reference()
++        result=r.score(self.a,self.h,self.raw,self.reconcile(self.empty_reads()),ref,r.flow.sha(ref))
++        self.assertEqual(result['metrics']['before']['correct'],4)
++        self.assertEqual(result['metrics']['after']['correct'],4)
++        self.assertEqual(result['unmatched_cards'],0)
++        self.assertFalse(result['independence_verified'])
++    def test_new_photo_prepare_and_seal(self):
++        with tempfile.TemporaryDirectory() as td:
++            td=Path(td); photo=td/'new.png'; session=td/'session'
++            rng=random.Random(709);Image.frombytes('RGB',(128,128),rng.randbytes(128*128*3)).save(photo)
++            pre=r.prepare_reference(ROOT,photo,session);ph=pre['prepared_sha256']
++            template=r.flow.local_json(session/'reference_template.json')
++            panel=(session/'physical_reference.html').read_text()
++            self.assertIn('data:image/jpeg;base64,',panel)
++            self.assertIn(template['source_sha256'],panel)
++            self.assertNotIn('preferred_review_name',panel)
++            self.assertFalse((session/'result').exists())
++            ref=dict(template,reviewed_all=True,reviewer='fixture',regions=[dict(id='R1',box=[.1,.1,.9,.9],name='fixture')])
++            sealed=r.seal_reference(ROOT,session,ph,ref)
++            with self.assertRaises(ValueError):r.finish_reference(ROOT,session,ph,'0'*64)
++            with patch.object(platform,'system',return_value='Linux'):
++                with self.assertRaisesRegex(RuntimeError,'no fallback'):
++                    r.finish_reference(ROOT,session,ph,sealed['seal_sha256'])
++            self.assertFalse((session/'result').exists())
++    def test_scores_reject_changed_baseline(self):
++        ref=self.reference();report=self.reconcile(self.empty_reads())
++        c=next(c for c in report['rows'] if c['preferred_review_name'])
++        c['preferred_review_name']=None
++        with self.assertRaises(ValueError):r.score(self.a,self.h,self.raw,report,ref,r.flow.sha(ref))
++    def test_bad_reference(self):
++        ref=self.reference();ref['regions'].append(dict(ref['regions'][0],id='extra'))
++        with self.assertRaises(ValueError):r.physical_reference(self.raw,ref)
++        ref=self.reference();ref['reviewed_all']=False
++        with self.assertRaises(ValueError):r.physical_reference(self.raw,ref)
++        ref=self.reference()
++        with self.assertRaises(ValueError):r.score(self.a,self.h,self.raw,self.reconcile(self.empty_reads()),ref,'0'*64)
++
++if __name__=='__main__':unittest.main()
+-- 
+2.56.1
+

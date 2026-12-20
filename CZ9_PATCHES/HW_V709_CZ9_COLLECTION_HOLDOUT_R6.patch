@@ -1,0 +1,542 @@
+diff --git a/jarvis_hw/collection_holdout_v709.py b/jarvis_hw/collection_holdout_v709.py
+new file mode 100644
+index 0000000..ebe0ace
+--- /dev/null
++++ b/jarvis_hw/collection_holdout_v709.py
+@@ -0,0 +1,312 @@
++"""CZ9 R6: prospective whole-photo model evaluation, no automatic approval.
++
++Freeze a reviewed bank and code, prepare a blind manual reference, seal it,
++then run native OCR and R5 independently of the manual labels. Accuracy is
++reported against operator claims, never as independently attested truth.
++"""
++import argparse
++import json
++import platform
++from pathlib import Path
++from . import apple_photo_flow_v424 as flow, photo_recognition_v705 as p705
++from . import photo_retry_v709 as retry, curated_photo_review_v709 as r5
++from . import reference_curation_v709 as curator, photo_visual_v709 as visual
++from . import photo_body_v709 as body
++from .evidence import FLAGS
++from .rank import identity_tokens
++from .transfer import hash_ok, write_new
++from .workflow import digest, read_input
++
++SCHEMA = 'jarvis-collection-holdout-v709-r6'
++PREP_FILES = ('prepared', 'protocol.json', 'reference_template.json', 'physical_reference.html')
++SEALED_FILES = (*PREP_FILES, 'reference.json', 'seal.json')
++MATCH_IOU = .50
++METHODS = ('ocr_before', 'ocr_retry', 'rgb_base', 'rgb_wide', 'visual_base',
++           'visual_wide', 'visual_consensus')
++STATES = ('correct', 'wrong', 'unresolved', 'missed_detection', 'geometry_ambiguous', 'unknown_reference')
++
++
++def verify_query(raw, bank, source_group, source_uri):
++    if not curator.text_ok(source_group, 1000) or not curator.text_ok(source_uri, 1000):
++        raise ValueError('Explicit provenance required')
++    known, fps = curator.development_fingerprints()
++    im = curator.image(raw)
++    parent = r5.parent_features(raw, im, source_group, source_uri)
++    if parent['sha256'] in known or any((a^b).bit_count() <= 5 for a in parent['fingerprints'] for b in fps):
++        raise ValueError('Known or similar development image')
++    # For a prospective test, even rejected bank rows cannot share the query
++    # parent or declared origin. Crop-level exclusion remains in R5.
++    groups = curator.groups([b[0] for b in bank] + [parent])
++    if groups[-1] in groups[:-1]:
++        raise ValueError('Holdout source related to reference bank')
++    return im
++
++
++def frozen_bank(root, index, bank_folder, bank_hash):
++    bank, sealed = curator.verify_sealed(root, index, bank_folder, bank_hash)
++    if sealed['role'] != 'bank' or not any(d['reference_eligible'] for _,d,_ in bank):
++        raise ValueError('Nonempty reviewed sealed bank required')
++    return bank
++
++
++def prepare(root, photo, index, bank_folder, bank_hash, session, *,
++            source_group, source_uri, geometry_engine, wheel_engine):
++    if geometry_engine not in visual.ENGINES or wheel_engine not in body.WHEEL_ENGINES:
++        raise ValueError('Explicit engine selection required')
++    root, index, bank_folder = [Path(p).resolve(strict=True) for p in (root,index,bank_folder)]
++    bank = frozen_bank(root,index,bank_folder,bank_hash)
++    raw = read_input(photo); verify_query(raw,bank,source_group,source_uri)
++    session = flow.new_dir(root,session)
++    prep = flow.prepare(root,photo,session/'prepared')
++    if prep['photo_sha256'] != digest(raw):
++        raise ValueError('Photo changed during preparation')
++    protocol = dict(schema=SCHEMA, prepared_sha256=flow.sha(prep), source_sha256=digest(raw),
++                    index_path=str(index), index_sha256=curator.INDEX_SHA,
++                    bank_folder=str(bank_folder), bank_sha256=bank_hash,
++                    code_sha256=curator.code_anchor(), source_group=source_group,
++                    source_uri=source_uri, geometry_engine=geometry_engine,
++                    wheel_engine=wheel_engine, geometry_iou=MATCH_IOU,
++                    methods=list(METHODS), independence_verified=False, **FLAGS)
++    im, _ = p705.image_info(raw)
++    template = dict(schema='jarvis-physical-ref-v709-cz9-r1',kind='independent_unverified',
++                    source_sha256=digest(raw),size=list(im.size),reviewed_all=False,reviewer='',regions=[])
++    write_new(session/'protocol.json',protocol)
++    write_new(session/'reference_template.json',template)
++    flow.write_blob(session/'physical_reference.html',retry.reference_panel(im,template))
++    return dict(protocol_sha256=flow.sha(protocol),panel=str(session/'physical_reference.html'),**FLAGS)
++
++
++def checked_protocol(root, session, protocol_hash, *, sealed):
++    session = flow.exact(flow.external(root,session), SEALED_FILES if sealed else PREP_FILES)
++    protocol = flow.anchored(session,'protocol.json',SCHEMA,protocol_hash)
++    if (protocol['code_sha256'] != curator.code_anchor() or protocol['methods'] != list(METHODS)
++            or protocol['geometry_iou'] != MATCH_IOU or protocol['index_sha256'] != curator.INDEX_SHA
++            or protocol['geometry_engine'] not in visual.ENGINES or protocol['wheel_engine'] not in body.WHEEL_ENGINES
++            or protocol['independence_verified'] is not False):
++        raise ValueError('Frozen code, catalog or settings changed')
++    folder,_,_,_ = flow.verify_prepared(root,session/'prepared',protocol['prepared_sha256'])
++    raw = flow.local_bytes(folder/'source.image')
++    if digest(raw) != protocol['source_sha256']:
++        raise ValueError('Frozen source mismatch')
++    bank = frozen_bank(root,protocol['index_path'],protocol['bank_folder'],protocol['bank_sha256'])
++    verify_query(raw,bank,protocol['source_group'],protocol['source_uri'])
++    return session,protocol,raw
++
++
++def resolve_truth(raw, reference, pages):
++    """Exact normalized eligible catalog name; duplicated names stay ambiguous."""
++    rows = retry.physical_reference(raw,reference)
++    lookup = {}
++    for pid,p in pages.items():
++        if p['scope'] == 'eligible':
++            lookup.setdefault(tuple(identity_tokens(p['name'])), []).append(pid)
++    out = []
++    for row in rows:
++        name = row['name']; token = tuple(identity_tokens(name)) if name else ()
++        ids = sorted(lookup.get(token, [])) if token else []
++        status = ('unknown' if name is None else 'unique' if len(ids)==1
++                  else 'ambiguous' if ids else 'not_in_catalog')
++        out.append(dict(id=row['id'],box=row['box'],name=name,
++                        catalog_status=status,page_id=ids[0] if len(ids)==1 else None,
++                        matching_page_ids=ids))
++    return out
++
++
++def seal(root, session, protocol_hash, reference):
++    session,protocol,raw = checked_protocol(root,session,protocol_hash,sealed=False)
++    _,pages = curator.catalog(protocol['index_path'])
++    truth = resolve_truth(raw,reference,pages)
++    receipt = dict(schema=SCHEMA,protocol_sha256=protocol_hash,
++                   reference_sha256=flow.sha(reference),truth_sha256=flow.sha(truth),
++                   independence_verified=False,**FLAGS)
++    write_new(session/'reference.json',reference)
++    write_new(session/'seal.json',receipt)
++    return dict(seal_sha256=flow.sha(receipt),regions=len(truth),
++                unique_catalog_names=sum(r['catalog_status']=='unique' for r in truth),**FLAGS)
++
++
++def verify_seal(root, session, protocol_hash, seal_hash):
++    session,protocol,raw = checked_protocol(root,session,protocol_hash,sealed=True)
++    reference = flow.local_json(session/'reference.json')
++    _,pages = curator.catalog(protocol['index_path'])
++    truth = resolve_truth(raw,reference,pages)
++    receipt = flow.anchored(session,'seal.json',SCHEMA,seal_hash)
++    if receipt != dict(schema=SCHEMA,protocol_sha256=protocol_hash,
++                       reference_sha256=flow.sha(reference),truth_sha256=flow.sha(truth),
++                       independence_verified=False,**FLAGS):
++        raise ValueError('Reference seal mismatch')
++    return session,protocol,raw,truth
++
++
++def geometry(cards, truth):
++    """Only unambiguous mutual one-to-one matches. Never use model labels."""
++    edges = {r['id']: [] for r in truth}; inverse = {c['index']: [] for c in cards}
++    for ref in truth:
++        for card in cards:
++            iou = flow.auto.iou(ref['box'],card['box'])
++            if iou >= MATCH_IOU:
++                edges[ref['id']].append((card['index'],iou))
++                inverse[card['index']].append(ref['id'])
++    linked = {}
++    for ident,options in edges.items():
++        if len(options)==1 and len(inverse[options[0][0]])==1:
++            linked[ident] = options[0]
++    return linked, edges, inverse
++
++
++def candidates(row, method, baseline):
++    if method == 'ocr_before':
++        name = baseline['preferred_review_name']
++        return [dict(name=name,page_id=None)] if name else []
++    if method == 'ocr_retry':
++        q = row['retry_review']
++        name = q['preferred_review_name'] if q is not None else None
++        return [dict(name=name,page_id=None)] if name else []
++    if method == 'visual_consensus':
++        compare = row['comparison']
++        if compare['state'] not in ('consistent_with_ocr_name','visual_only_review'):
++            return []
++        pid = compare['consistent_page_id']
++        for view in row['views'].values():
++            options = (view['ranking'] or {}).get('visual',[])
++            if options and options[0]['page_id']==pid:
++                return options[:1]
++        raise ValueError('Unbound consensus')
++    ranker,view = method.split('_')
++    return ((row['views'].get(view,{}).get('ranking') or {}).get('coarse' if ranker=='rgb' else 'visual',[]))
++
++
++def name_equal(a,b):
++    return bool(a and b and identity_tokens(a) and identity_tokens(a)==identity_tokens(b))
++
++
++def score(raw, assignment, a_hash, report, report_hash, truth, pages):
++    """Pure scoring; no truth can influence card assignment or rankers."""
++    retry.checked_assignment(assignment,a_hash,raw)
++    if (not hash_ok(report_hash) or flow.sha(report)!=report_hash or report.get('schema')!=r5.SCHEMA
++            or report['source_sha256']!=digest(raw) or report['assignment_sha256']!=a_hash
++            or report['index_sha256']!=curator.INDEX_SHA or any(report.get(k) is not False for k in FLAGS)
++            or report['automatic_name_promotions']!=0 or report['accuracy_measured'] is not False):
++        raise ValueError('R5 report anchor mismatch')
++    cards={c['index']:c for c in assignment['cards']}; rows={r['index']:r for r in report['rows']}
++    if set(cards)!=set(rows) or len(rows)!=len(report['rows']):
++        raise ValueError('R5 card coverage mismatch')
++    for i,c in cards.items():
++        row=rows[i]
++        if (row['baseline_review']!=c['name_review'] or row['variant_options']!=c['variant_options']
++                or row['confirmed'] is not False or row['comparison']['visual_name_promoted'] is not False):
++            raise ValueError('R5 changed evidence')
++        for v in row['views'].values():
++            if v['ranking']:
++                for k in ('coarse','visual'):
++                    opts=v['ranking'][k]
++                    if len(opts)>3 or len({o['page_id'] for o in opts})!=len(opts):
++                        raise ValueError('Unexpected ranking length or repeated identity')
++                    for o in opts:
++                        pid=o['page_id']
++                        if pid not in pages or pages[pid]['scope']!='eligible' or o['name']!=pages[pid]['name']:
++                            raise ValueError('Ranking catalog identity mismatch')
++    if len({r['id'] for r in truth})!=len(truth):
++        raise ValueError('Duplicate truth ID')
++    matched,edges,inverse=geometry(list(cards.values()),truth)
++    details=[]
++    for ref in truth:
++        ident=ref['id']; pair=matched.get(ident); i=pair[0] if pair else None
++        geometry_status='matched' if pair else 'geometry_ambiguous' if edges[ident] else 'missed_detection'
++        method_results={}
++        for method in METHODS:
++            opts=candidates(rows[i],method,cards[i]['name_review']) if pair else []
++            top=opts[0] if opts else None
++            if ref['name'] is None:
++                status='unknown_reference'
++            elif not pair:
++                status=geometry_status
++            elif not top:
++                status='unresolved'
++            else:
++                status='correct' if name_equal(top['name'],ref['name']) else 'wrong'
++            top3=any(name_equal(o['name'],ref['name']) for o in opts) if ref['name'] is not None else None
++            # Exact page IDs are only meaningful for uniquely resolvable truth and visual methods.
++            exact=None
++            exact_top3=None
++            if ref['page_id'] is not None and not method.startswith('ocr_'):
++                exact = ('correct' if top['page_id']==ref['page_id'] else 'wrong') if top else status
++                exact_top3=any(o['page_id']==ref['page_id'] for o in opts)
++            method_results[method]=dict(status=status,top1=top,top3_hit=top3,
++                                        exact_page_status=exact,exact_page_top3_hit=exact_top3)
++        details.append(dict(reference_id=ident,expected_name=ref['name'],expected_page_id=ref['page_id'],
++                            catalog_status=ref['catalog_status'],matching_page_ids=ref['matching_page_ids'],card_index=i,
++                            iou=pair[1] if pair else None,geometry_status=geometry_status,methods=method_results))
++    metrics={}
++    for method in METHODS:
++        result=[d['methods'][method] for d in details]
++        count={s:sum(r['status']==s for r in result) for s in STATES}
++        exact=[r for r in result if r['exact_page_status'] is not None]
++        metrics[method]=dict(count,known_name_total=len(result)-count['unknown_reference'],
++                             top3_hits=sum(r['top3_hit'] is True for r in result),
++                             exact_page_total=len(exact),exact_page_correct=sum(r['exact_page_status']=='correct' for r in exact),
++                             exact_page_wrong=sum(r['exact_page_status']=='wrong' for r in exact),
++                             exact_page_top3_hits=sum(r['exact_page_top3_hit'] is True for r in exact))
++    geometry_metrics=dict(manual_count=len(truth),detector_count=len(cards),matched=len(matched),
++                          missed=sum(not e for e in edges.values()),ambiguous_references=sum(bool(e) and k not in matched for k,e in edges.items()),
++                          extra_detections=[i for i,e in inverse.items() if not e],
++                          ambiguous_detections=[i for i,e in inverse.items() if e and i not in {v[0] for v in matched.values()}])
++    return dict(schema=SCHEMA,r5_report_sha256=report_hash,assignment_sha256=a_hash,
++                geometry=geometry_metrics,metrics=metrics,details=details,threshold=MATCH_IOU,
++                bank=dict(available=report['bank_available'],excluded_related=report['bank_excluded_related'],
++                          models=report['bank_model_count']),
++                known_or_near_development=report['known_or_near_development'],
++                independence_verified=False,operator_reference_claim_only=True,
++                accuracy_independently_verified=False,**FLAGS)
++
++
++def finish(root, session, protocol_hash, seal_hash):
++    session,protocol,raw,truth = verify_seal(root,session,protocol_hash,seal_hash)
++    if platform.system()!='Darwin' or platform.machine()!='arm64':
++        raise RuntimeError('Native Apple Silicon macOS required; no fallback')
++    folder=session/'prepared'; photo=folder/'source.image'
++    rr=flow.finish(root,folder,protocol['prepared_sha256'],session/'result')
++    rr,d=flow.verify(root,folder,protocol['prepared_sha256'],session/'result',flow.sha(rr))
++    if rr['mode']!='native_runner':
++        raise ValueError('Native runner required')
++    a,_=p705.build(d,rr['desk_sha256'],photo,Path(root)/retry.CAT,Path(root)/retry.REFS)
++    ah=flow.sha(a); write_new(session/'assignment.json',a)
++    text=retry.retry(root,photo,a,ah,session/'retry',engine='apple')
++    # No manual truth is passed to the OCR or R5 ranking code.
++    report,_=r5.build(root,raw,a,ah,protocol['index_path'],protocol['bank_folder'],protocol['bank_sha256'],
++                      source_group=protocol['source_group'],source_uri=protocol['source_uri'],
++                      geometry_engine=protocol['geometry_engine'],wheel_engine=protocol['wheel_engine'],
++                      retry_report=text,retry_hash=flow.sha(text))
++    if report['known_or_near_development'] or report['code_sha256']!=protocol['code_sha256']:
++        raise ValueError('Holdout development or code mismatch')
++    write_new(session/'curated_photo_review.json',report)
++    _,pages=curator.catalog(protocol['index_path'])
++    result=score(raw,a,ah,report,flow.sha(report),truth,pages)
++    result.update(protocol_sha256=protocol_hash,seal_sha256=seal_hash,
++                  native_runner_claim=True,native_origin_attested=False,
++                  bank_sha256=protocol['bank_sha256'],reference_claim_sha256=flow.sha(truth))
++    write_new(session/'evaluation.json',result)
++    return dict(evaluation_sha256=flow.sha(result),geometry=result['geometry'],metrics=result['metrics'],**FLAGS)
++
++
++def main(argv=None):
++    parser=argparse.ArgumentParser(description=__doc__); commands=parser.add_subparsers(dest='cmd',required=True)
++    prep=commands.add_parser('prepare')
++    for k in ('root','photo','index','bank_folder','bank_hash','session'): prep.add_argument(k)
++    prep.add_argument('--source-group',required=True);prep.add_argument('--source-uri',required=True)
++    prep.add_argument('--geometry-engine',choices=visual.ENGINES,required=True)
++    prep.add_argument('--wheel-engine',choices=body.WHEEL_ENGINES,required=True)
++    for k in ('seal','finish'):
++        q=commands.add_parser(k)
++        for arg in ('root','session','protocol_hash', 'reference' if k=='seal' else 'seal_hash'):q.add_argument(arg)
++    a=parser.parse_args(argv)
++    if a.cmd=='prepare':
++        result=prepare(a.root,a.photo,a.index,a.bank_folder,a.bank_hash,a.session,
++                       source_group=a.source_group,source_uri=a.source_uri,
++                       geometry_engine=a.geometry_engine,wheel_engine=a.wheel_engine)
++    elif a.cmd=='seal':result=seal(a.root,a.session,a.protocol_hash,flow.external_json(a.reference))
++    else:result=finish(a.root,a.session,a.protocol_hash,a.seal_hash)
++    print(json.dumps(result,ensure_ascii=False))
++
++
++if __name__=='__main__':main()
+diff --git a/tests/test_collection_holdout_v709.py b/tests/test_collection_holdout_v709.py
+new file mode 100644
+index 0000000..e247866
+--- /dev/null
++++ b/tests/test_collection_holdout_v709.py
+@@ -0,0 +1,218 @@
++"""CZ9 R6: synthetic prospective sessions and real historical replay only."""
++import copy
++import os
++import random
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image
++from jarvis_hw import collection_holdout_v709 as r
++from test_reference_curation_v709 import fixture
++from test_curated_photo_review_v709 import Replay as R5Replay
++
++ROOT=Path(__file__).resolve().parents[2]
++INDEX=Path(os.environ.get('HW_CURATION_INDEX',str(ROOT/'catalog_index.json')))
++PHOTO=Path(os.environ.get('HW_V705_PHOTO',str(ROOT/'ZDJECIE_TESTOWE'/'collection_01.webp')))
++E=Path(os.environ.get('HW_V705_EVIDENCE',str(ROOT/'DOWODY_M1_V424')))
++
++
++class Geometry(unittest.TestCase):
++    def test_exact_and_missing_and_extra(self):
++        cards=[dict(index=1,box=[0,0,.4,.4]),dict(index=2,box=[.6,.6,1,1])]
++        truth=[dict(id='A',box=[0,0,.4,.4]),dict(id='B',box=[.4,0,.8,.4])]
++        matched,edges,inverse=r.geometry(cards,truth)
++        self.assertEqual(matched,{'A':(1,1.0)})
++        self.assertEqual(edges['B'],[])
++        self.assertEqual(inverse[2],[])
++    def test_ambiguous_never_resolved_by_names(self):
++        cards=[dict(index=1,box=[0,0,.6,.6],name='A'),dict(index=2,box=[.15,0,.75,.6],name='B')]
++        truth=[dict(id='A',box=[0,0,.6,.6],name='A'),dict(id='B',box=[.15,0,.75,.6],name='B')]
++        linked,edges,inverse=r.geometry(cards,truth)
++        self.assertFalse(linked)
++        self.assertEqual([len(x) for x in edges.values()],[2,2])
++        self.assertEqual([len(x) for x in inverse.values()],[2,2])
++    def test_unknown_and_duplicate_catalog_names(self):
++        raw=fixture(8);size=list(r.curator.image(raw).size)
++        ref=dict(schema='jarvis-physical-ref-v709-cz9-r1',kind='independent_unverified',
++                 source_sha256=r.digest(raw),size=size,reviewed_all=True,reviewer='fixture',
++                 regions=[dict(id='A',name='Model A',box=[0,0,.25,1]),
++                          dict(id='B',name='Model B',box=[.25,0,.5,1]),
++                          dict(id='C',name='Model C',box=[.5,0,.75,1]),
++                          dict(id='D',name=None,box=[.75,0,1,1])])
++        pages={'p1':dict(name='Model A',scope='eligible'),'p2':dict(name='MODEL A',scope='eligible'),
++               'p3':dict(name='Model B',scope='eligible'),'p4':dict(name='Model C',scope='excluded')}
++        rows=r.resolve_truth(raw,ref,pages)
++        self.assertEqual([x['catalog_status'] for x in rows],['ambiguous','unique','not_in_catalog','unknown'])
++        self.assertEqual(rows[1]['page_id'],'p3')
++        self.assertEqual(rows[0]['matching_page_ids'],['p1','p2'])
++        self.assertIsNone(rows[0]['page_id'])
++
++
++@unittest.skipUnless(INDEX.is_file() and PHOTO.is_file() and E.is_dir(),'Explicit pilot inputs missing')
++class Prospective(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.temp=tempfile.TemporaryDirectory();cls.folder=Path(cls.temp.name)
++        cls.source=cls.folder/'bank_source';cls.source.mkdir()
++        _,cls.pages=r.curator.catalog(INDEX)
++        cls.pid=next(pid for pid,x in cls.pages.items() if x['scope']=='eligible')
++        name='reference.png';(cls.source/name).write_bytes(fixture(100))
++        manifest=[dict(file=name,source_kind='operator_photo',source_uri='synthetic ref',source_group='fixture bank',
++                       author='synthetic fixture',rights_basis='operator_permission',rights_evidence='generated',
++                       candidate_page_ids=[cls.pid],crop_box=None,expected_parent_sha256=None)]
++        cls.bank=cls.folder/'bank'
++        receipt=r.curator.prepare(ROOT,INDEX,cls.source,manifest,'bank',cls.bank)
++        prep=r.flow.local_json(cls.bank/'prepared.json');dec=r.curator.template(prep)
++        dec['decisions'][0].update(reviewer='fixture',note='synthetic only',rights_reviewed=True,rights_note='generated',
++                                  model_reviewed=True,page_id=cls.pid,model_note='fixture label')
++        cls.bank_hash=r.curator.seal(ROOT,INDEX,cls.bank,receipt['prepared_sha256'],dec)['sealed_sha256']
++        rng=random.Random(709);cls.photo=cls.folder/'query.png'
++        Image.frombytes('RGB',(128,128),rng.randbytes(128*128*3)).save(cls.photo)
++        cls.kw=dict(source_group='fixture query',source_uri='synthetic prospective image',
++                    geometry_engine='scipy_reconstruction',wheel_engine='disabled')
++    @classmethod
++    def tearDownClass(cls):
++        cls.temp.cleanup()
++    def new(self,name):
++        folder=self.folder/name
++        receipt=r.prepare(ROOT,self.photo,INDEX,self.bank,self.bank_hash,folder,**self.kw)
++        ref=r.flow.local_json(folder/'reference_template.json')
++        ref.update(reviewed_all=True,reviewer='fixture',regions=[dict(id='A',name=self.pages[self.pid]['name'],box=[0,0,1,1])])
++        return folder,receipt['protocol_sha256'],ref
++    def test_blind_prepare_seal_native_gate(self):
++        s,h,ref=self.new('blind')
++        panel=(s/'physical_reference.html').read_text()
++        self.assertIn('data:image/jpeg;base64,',panel)
++        self.assertNotIn('preferred_review_name',panel)
++        self.assertNotIn(self.pages[self.pid]['name'],panel)
++        self.assertEqual({p.name for p in s.iterdir()},set(r.PREP_FILES))
++        seal=r.seal(ROOT,s,h,ref)['seal_sha256']
++        _,protocol,raw,truth=r.verify_seal(ROOT,s,h,seal)
++        self.assertEqual(truth[0]['name'],self.pages[self.pid]['name'])
++        self.assertEqual(raw,self.photo.read_bytes())
++        self.assertEqual(protocol['bank_sha256'],self.bank_hash)
++        with patch.object(r.platform,'system',return_value='Linux'):
++            with self.assertRaisesRegex(RuntimeError,'no fallback'):
++                r.finish(ROOT,s,h,seal)
++        self.assertFalse((s/'result').exists())
++    def test_unsealed_and_unexpected_file(self):
++        s,h,ref=self.new('unsealed')
++        with self.assertRaises(ValueError):r.finish(ROOT,s,h,'0'*64)
++        (s/'prediction.json').write_text('{}')
++        with self.assertRaises(ValueError):r.seal(ROOT,s,h,ref)
++    def test_changed_reference_and_seal(self):
++        s,h,ref=self.new('changed')
++        with self.assertRaises(ValueError):r.seal(ROOT,s,'0'*64,ref)
++        seal=r.seal(ROOT,s,h,ref)['seal_sha256']
++        with self.assertRaises(ValueError):r.verify_seal(ROOT,s,h,'0'*64)
++        ref['regions'][0]['name']='other'
++        (s/'reference.json').write_text(__import__('json').dumps(ref))
++        with self.assertRaises(ValueError):r.verify_seal(ROOT,s,h,seal)
++    def test_changed_frozen_code(self):
++        s,h,ref=self.new('code')
++        with patch.object(r.curator,'code_anchor',return_value='0'*64):
++            with self.assertRaises(ValueError):r.seal(ROOT,s,h,ref)
++    def test_development_and_bank_source_rejected(self):
++        for photo,kw in [(PHOTO,self.kw),(self.photo,dict(self.kw,source_group='fixture bank')),
++                         (self.source/'reference.png',self.kw)]:
++            out=self.folder/('rejected'+str(len(list(self.folder.iterdir()))))
++            with self.assertRaises(ValueError):r.prepare(ROOT,photo,INDEX,self.bank,self.bank_hash,out,**kw)
++            self.assertFalse(out.exists())
++    def test_complete_workflow_mocked_native_transport(self):
++        # The real preparation, verification, R5 ranking and scoring execute.
++        # Only the native runner transport is substituted, so this is not a Mac test.
++        s,h,ref=self.new('full_fixture')
++        seal=r.seal(ROOT,s,h,ref)['seal_sha256']
++        def empty_native(root,p,ph,folder,m,mh):
++            return [dict(file=row['id']+'.png',lines=[]) for row in m['reads']]
++        def empty_retry(root,paths,engine):
++            self.assertEqual(engine,'apple')
++            return [dict(file=Path(path).name,lines=[]) for path in paths]
++        with patch.object(r.platform,'system',return_value='Darwin'),patch.object(r.platform,'machine',return_value='arm64'), \
++                patch.object(r.flow.auto,'native_read',side_effect=empty_native) as native, \
++                patch.object(r.retry,'run_engine',side_effect=empty_retry), \
++                patch.object(r.r5,'build',wraps=r.r5.build) as visual:
++            result=r.finish(ROOT,s,h,seal)
++            native.assert_called_once();visual.assert_called_once()
++            self.assertNotIn('truth',visual.call_args.kwargs)
++            self.assertNotIn('reference',visual.call_args.kwargs)
++        saved=r.flow.local_json(s/'evaluation.json')
++        self.assertEqual(r.flow.sha(saved),result['evaluation_sha256'])
++        self.assertEqual(saved['geometry']['manual_count'],1)
++        self.assertFalse(saved['native_origin_attested'])
++        self.assertFalse(saved['accuracy_independently_verified'])
++        self.assertTrue((s/'curated_photo_review.json').is_file())
++        with self.assertRaises(ValueError):r.finish(ROOT,s,h,seal)
++    def test_bank_mutation(self):
++        s,h,ref=self.new('bankchange')
++        p=self.source/'reference.png';raw=p.read_bytes()
++        try:
++            p.write_bytes(fixture(101))
++            with self.assertRaises(ValueError):r.seal(ROOT,s,h,ref)
++        finally:p.write_bytes(raw)
++
++
++@unittest.skipUnless(INDEX.is_file() and PHOTO.is_file() and E.is_dir(),'Explicit pilot inputs missing')
++class RealReplay(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        # Actual R5 ranking on archived development pixels. References and labels
++        # are fixtures; no field accuracy or native execution is represented.
++        R5Replay.setUpClass()
++        cls.base=R5Replay;cls.raw=cls.base.raw;cls.a=cls.base.a;cls.h=cls.base.h
++        cls.report=cls.base.report
++        _,cls.pages=r.curator.catalog(INDEX)
++        cls.ref=dict(schema='jarvis-physical-ref-v709-cz9-r1',kind='independent_unverified',
++                     source_sha256=r.digest(cls.raw),size=cls.a['size'],reviewed_all=True,reviewer='fixture',
++                     regions=[dict(id=f'R{i}',name=c['name_review']['preferred_review_name'],box=c['box'])
++                              for i,c in enumerate(cls.a['cards'])])
++        cls.truth=r.resolve_truth(cls.raw,cls.ref,cls.pages)
++    @classmethod
++    def tearDownClass(cls):
++        R5Replay.tearDownClass()
++    def calc(self,report=None,truth=None):
++        report=self.report if report is None else report
++        return r.score(self.raw,self.a,self.h,report,r.flow.sha(report),self.truth if truth is None else truth,self.pages)
++    def test_real_replay_measurement_contract(self):
++        result=self.calc()
++        self.assertEqual(result['geometry']['manual_count'],9)
++        self.assertEqual(result['geometry']['matched'],9)
++        self.assertEqual(result['metrics']['ocr_before']['correct'],4)
++        self.assertEqual(result['metrics']['ocr_before']['unknown_reference'],5)
++        for method in r.METHODS:
++            m=result['metrics'][method]
++            self.assertEqual(sum(m[k] for k in r.STATES),9)
++            self.assertEqual(m['known_name_total'],4)
++            self.assertLessEqual(m['top3_hits'],4)
++        self.assertTrue(result['known_or_near_development'])
++        self.assertFalse(result['accuracy_independently_verified'])
++        self.assertTrue(all(result[k] is False for k in r.FLAGS))
++        print('R6_DEVELOPMENT_FIXTURE',result['geometry'],'not independent accuracy')
++    def test_missed_and_unknown_kept_in_denominator(self):
++        truth=copy.deepcopy(self.truth)
++        truth.append(dict(id='miss',name='fixture absent',box=[.99,.99,1,1],
++                          catalog_status='not_in_catalog',page_id=None,matching_page_ids=[]))
++        result=self.calc(truth=truth)
++        self.assertEqual(result['geometry']['missed'],1)
++        self.assertEqual(result['metrics']['ocr_before']['missed_detection'],1)
++        self.assertEqual(result['metrics']['ocr_before']['known_name_total'],5)
++    def test_incorrect_text_is_not_credited(self):
++        truth=copy.deepcopy(self.truth)
++        row=next(x for x in truth if x['name'] is not None)
++        row.update(name='unrelated fixture expected',page_id=None,catalog_status='not_in_catalog',matching_page_ids=[])
++        result=self.calc(truth=truth)
++        self.assertEqual(result['metrics']['ocr_before']['correct'],3)
++        self.assertEqual(result['metrics']['ocr_before']['wrong'],1)
++    def test_tampered_result(self):
++        with self.assertRaises(ValueError):r.score(self.raw,self.a,self.h,self.report,'0'*64,self.truth,self.pages)
++        x=copy.deepcopy(self.report);x['rows'][0]['baseline_review']['preferred_review_name']='invented'
++        with self.assertRaises(ValueError):self.calc(report=x)
++    def test_ranking_tampering(self):
++        x=copy.deepcopy(self.report)
++        row=next(v for rr in x['rows'] for v in rr['views'].values() if v['ranking'] and v['ranking']['visual'])
++        row['ranking']['visual'][0]['name']='fake'
++        with self.assertRaises(ValueError):self.calc(report=x)
++
++
++if __name__=='__main__':unittest.main()

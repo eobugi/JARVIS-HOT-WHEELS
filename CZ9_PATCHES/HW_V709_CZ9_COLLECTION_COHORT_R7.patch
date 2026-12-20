@@ -1,0 +1,504 @@
+diff --git a/tests/test_collection_cohort_v709.py b/tests/test_collection_cohort_v709.py
+new file mode 100644
+index 0000000..a9b0b94
+--- /dev/null
++++ b/tests/test_collection_cohort_v709.py
+@@ -0,0 +1,206 @@
++"""CZ9 R7: aggregation arithmetic and full synthetic cohort with mocked native OCR."""
++import copy
++import io
++import os
++import random
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image
++from tools import collection_cohort_v709 as r
++import test_collection_holdout_v709 as r6_tests
++from test_reference_curation_v709 import fixture
++
++ROOT=Path(__file__).resolve().parents[2]
++INDEX=Path(os.environ.get('HW_CURATION_INDEX',str(ROOT/'catalog_index.json')))
++PHOTO=Path(os.environ.get('HW_V705_PHOTO',str(ROOT/'ZDJECIE_TESTOWE'/'collection_01.webp')))
++E=Path(os.environ.get('HW_V705_EVIDENCE',str(ROOT/'DOWODY_M1_V424')))
++
++
++def metrics(total,correct,wrong,unknown,missed=0):
++    known=total-unknown
++    result=dict(correct=correct,wrong=wrong,unresolved=known-correct-wrong-missed,
++                missed_detection=missed,geometry_ambiguous=0,unknown_reference=unknown,
++                known_name_total=known,top3_hits=correct,exact_page_total=0,
++                exact_page_correct=0,exact_page_wrong=0,exact_page_top3_hits=0)
++    return {m:dict(result) for m in r.r6.METHODS}
++
++
++def evaluation(total,matched,correct,wrong,unknown):
++    return dict(geometry=dict(manual_count=total,detector_count=matched+1,matched=matched,
++                              missed=total-matched,ambiguous_references=0,
++                              extra_detections=[101],ambiguous_detections=[]),
++                metrics=metrics(total,correct,wrong,unknown,total-matched))
++
++
++class Arithmetic(unittest.TestCase):
++    def test_micro_macro_distinct_denominators(self):
++        a=evaluation(10,9,8,1,0);b=evaluation(2,2,0,1,0)
++        s=r.summarize([a,b])
++        self.assertEqual(s['geometry']['counts']['manual_count'],12)
++        self.assertEqual(s['geometry']['counts']['detector_count'],13)
++        self.assertEqual(s['geometry']['counts']['matched'],11)
++        self.assertEqual(s['geometry']['matched_fraction_of_manual'],11/12)
++        self.assertEqual(s['geometry']['matched_fraction_of_detected'],11/13)
++        m=s['methods']['ocr_before']
++        self.assertEqual(m['counts']['wrong'],2)
++        self.assertEqual(m['card_weighted']['top1_all_known'],8/12)
++        self.assertEqual(m['collection_weighted']['top1_all_known'],dict(value=.4,collections=2))
++        self.assertEqual(m['card_weighted']['top1_when_proposed'],8/10)
++        self.assertEqual(m['card_weighted']['proposal_coverage'],10/12)
++        self.assertIsNone(m['card_weighted']['exact_page_top1'])
++    def test_unknown_reference_does_not_inflate_accuracy(self):
++        a=evaluation(2,2,0,0,2);b=evaluation(2,2,1,0,0)
++        m=r.summarize([a,b])['methods']['visual_base']
++        self.assertEqual(m['counts']['unknown_reference'],2)
++        self.assertEqual(m['counts']['known_name_total'],2)
++        self.assertEqual(m['card_weighted']['top1_all_known'],.5)
++        self.assertEqual(m['collection_weighted']['top1_all_known']['collections'],1)
++        none=r.summarize([a])['methods']['visual_base']
++        self.assertIsNone(none['card_weighted']['top1_all_known'])
++        self.assertEqual(none['collection_weighted']['top1_all_known'],dict(value=None,collections=0))
++    def test_impossible_counts_rejected(self):
++        a=evaluation(2,2,1,0,0)
++        a['metrics']['ocr_before']['correct']=3
++        with self.assertRaises(ValueError):r.summarize([a])
++        a=evaluation(2,2,1,0,0);a['geometry']['missed']=1
++        with self.assertRaises(ValueError):r.summarize([a])
++        a=evaluation(2,2,1,0,0);a['metrics']['ocr_retry']['top3_hits']=False
++        with self.assertRaises(ValueError):r.summarize([a])
++    def test_exact_page_metrics_separate(self):
++        a=evaluation(3,3,2,0,0)
++        m=a['metrics']['visual_base'];m.update(exact_page_total=2,exact_page_correct=1,
++                                              exact_page_wrong=1,exact_page_top3_hits=2)
++        result=r.summarize([a])['methods']['visual_base']['card_weighted']
++        self.assertAlmostEqual(result['top1_all_known'],2/3)
++        self.assertEqual(result['exact_page_top1'],.5)
++        self.assertEqual(result['exact_page_top3'],1)
++    def test_rotated_reencoded_duplicate_and_group(self):
++        raw=fixture(10);im=r.curator.image(raw)
++        buf=io.BytesIO();im.transpose(Image.Transpose.ROTATE_90).save(buf,'JPEG',quality=90)
++        b=buf.getvalue()
++        def entry(n,data,grp,uri):
++            return dict(session=n,seal_sha256=str(n),
++                        provenance=r.r5.parent_features(data,r.curator.image(data),grp,uri))
++        with self.assertRaises(ValueError):r.check_cohort([entry('A',raw,'g1','a'),entry('B',b,'g2','b')])
++        with self.assertRaises(ValueError):r.check_cohort([entry('A',raw,'g1','a'),entry('B',fixture(20),' G1 ','b')])
++        with self.assertRaises(ValueError):r.check_cohort([entry('A',raw,'a','same'),entry('B',fixture(20),'b','same')])
++
++
++@unittest.skipUnless(INDEX.is_file() and PHOTO.is_file() and E.is_dir(),'Explicit pilot inputs missing')
++class Cohort(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        r6_tests.Prospective.setUpClass();cls.base=r6_tests.Prospective
++        cls.temp=tempfile.TemporaryDirectory();cls.folder=Path(cls.temp.name)
++        cls.roster=[]
++        for i in range(2):
++            rng=random.Random(827+i);photo=cls.folder/f'q{i}.png'
++            Image.frombytes('RGB',(128,128),rng.randbytes(128*128*3)).save(photo)
++            session=cls.folder/f'session{i}'
++            p=r.r6.prepare(ROOT,photo,INDEX,cls.base.bank,cls.base.bank_hash,session,
++                           source_group=f'fixture collection {i}',source_uri=f'fixture photo {i}',
++                           geometry_engine='scipy_reconstruction',wheel_engine='disabled')
++            ref=r.flow.local_json(session/'reference_template.json')
++            ref.update(reviewed_all=True,reviewer='fixture',regions=[dict(id='A',
++                name=cls.base.pages[cls.base.pid]['name'],box=[0,0,1,1])])
++            seal=r.r6.seal(ROOT,session,p['protocol_sha256'],ref)
++            cls.roster.append(dict(session=str(session),protocol_sha256=p['protocol_sha256'],seal_sha256=seal['seal_sha256']))
++        cls.cohort=cls.folder/'cohort'
++        cls.cohort_hash=r.freeze(ROOT,cls.roster,cls.cohort,sample_kind='test_fixture')['cohort_sha256']
++        cls.frozen=r.flow.local_json(cls.cohort/'cohort.json')
++        # A second frozen roster is used for tamper checks; no duplicate source data.
++        cls.check=cls.folder/'check'
++        cls.check_hash=r.freeze(ROOT,cls.roster,cls.check,sample_kind='test_fixture')['cohort_sha256']
++        cls.receipts=[]
++        def empty_native(root,p,ph,folder,m,mh):
++            return [dict(file=row['id']+'.png',lines=[]) for row in m['reads']]
++        def empty_retry(root,paths,engine):
++            return [dict(file=Path(p).name,lines=[]) for p in paths]
++        for item in cls.roster:
++            with patch.object(r.r6.platform,'system',return_value='Darwin'),patch.object(r.r6.platform,'machine',return_value='arm64'), \
++                    patch.object(r.flow.auto,'native_read',side_effect=empty_native),patch.object(r.retry,'run_engine',side_effect=empty_retry):
++                rec=r.r6.finish(ROOT,item['session'],item['protocol_sha256'],item['seal_sha256'])
++            cls.receipts.append(dict(session=item['session'],evaluation_sha256=rec['evaluation_sha256']))
++    @classmethod
++    def tearDownClass(cls):
++        cls.temp.cleanup();r6_tests.Prospective.tearDownClass()
++    def test_real_pipeline_fixture_aggregation(self):
++        result=r.aggregate(ROOT,self.cohort,self.cohort_hash,self.receipts[::-1])
++        actual=r.flow.local_json(self.cohort/'aggregate.json')
++        self.assertEqual(r.flow.sha(actual),result['aggregate_sha256'])
++        self.assertEqual(actual['sessions'],2)
++        self.assertEqual(actual['summary']['geometry']['counts']['manual_count'],2)
++        self.assertEqual(actual['status'],'fixture_only')
++        self.assertFalse(actual['native_origin_attested'])
++        self.assertFalse(actual['independence_verified'])
++        self.assertFalse(actual['accuracy_independently_verified'])
++        self.assertFalse(actual['visual_rankings_reexecuted'])
++        self.assertEqual([x['session'] for x in actual['collections']],[x['session'] for x in self.roster])
++        with self.assertRaises(ValueError):r.aggregate(ROOT,self.cohort,self.cohort_hash,self.receipts)
++        print('R7_FIXTURE_COHORT',actual['sessions'],'sessions, synthetic native transport, not field performance')
++    def test_complete_receipts_required(self):
++        for recs in (self.receipts[:1],[self.receipts[0],self.receipts[0]],
++                     [*self.receipts,dict(session=str(self.folder),evaluation_sha256='0'*64)]):
++            with self.assertRaises(ValueError):r.aggregate(ROOT,self.check,self.check_hash,recs)
++        self.assertFalse((self.check/'aggregate.json').exists())
++    def test_refuse_finished_roster(self):
++        out=self.folder/'late'
++        with self.assertRaises(ValueError):r.freeze(ROOT,self.roster,out,sample_kind='test_fixture')
++        self.assertFalse(out.exists())
++    def test_wrong_cohort_or_receipt_anchor(self):
++        with self.assertRaises(ValueError):r.aggregate(ROOT,self.check,'0'*64,self.receipts)
++        changed=copy.deepcopy(self.receipts);changed[0]['evaluation_sha256']='0'*64
++        with self.assertRaises(ValueError):r.aggregate(ROOT,self.check,self.check_hash,changed)
++    def test_changed_evaluation_even_if_new_hash_supplied(self):
++        path=Path(self.roster[0]['session'])/'evaluation.json';original=path.read_bytes()
++        doc=r.flow.local_json(path)
++        doc['metrics']['ocr_before']['correct']+=1
++        try:
++            path.write_text(__import__('json').dumps(doc))
++            entry=self.frozen['entries'][0]
++            with self.assertRaisesRegex(ValueError,'Evaluation metrics'):
++                r.verified_session(ROOT,entry,self.frozen['settings'],r.flow.sha(doc))
++        finally:path.write_bytes(original)
++    def test_changed_code_or_cohort_tool(self):
++        with patch.object(r,'tool_anchor',return_value='0'*64):
++            with self.assertRaises(ValueError):r.aggregate(ROOT,self.check,self.check_hash,self.receipts)
++        with patch.object(r.curator,'code_anchor',return_value='0'*64):
++            with self.assertRaises(ValueError):r.aggregate(ROOT,self.check,self.check_hash,self.receipts)
++    def test_frozen_group_duplicate(self):
++        # Actual prepared/ sealed prospective sessions, different images but same group.
++        roster=[]
++        for i in range(2):
++            rng=random.Random(910+i);photo=self.folder/f'related{i}.png'
++            Image.frombytes('RGB',(128,128),rng.randbytes(128*128*3)).save(photo)
++            s=self.folder/f'related{i}'
++            p=r.r6.prepare(ROOT,photo,INDEX,self.base.bank,self.base.bank_hash,s,
++                           source_group='same collection',source_uri=f'related photo {i}',
++                           geometry_engine='scipy_reconstruction',wheel_engine='disabled')
++            ref=r.flow.local_json(s/'reference_template.json')
++            ref.update(reviewed_all=True,reviewer='fixture',regions=[dict(id='A',name=None,box=[0,0,1,1])])
++            seal=r.r6.seal(ROOT,s,p['protocol_sha256'],ref)
++            roster.append(dict(session=str(s),protocol_sha256=p['protocol_sha256'],seal_sha256=seal['seal_sha256']))
++        out=self.folder/'duplicate'
++        with self.assertRaisesRegex(ValueError,'Related collections'):
++            r.freeze(ROOT,roster,out,sample_kind='test_fixture')
++        self.assertFalse(out.exists())
++    def test_retry_profiles_replay_and_tamper(self):
++        d,h=r.p705.replay_desk(E,PHOTO,'806297fa6e837c923206bfdeba28b4c581bd54ad3865ee3d63b6d5bc2c90bfb2')
++        a,_=r.p705.build(d,h,PHOTO,ROOT/r.retry.CAT,ROOT/r.retry.REFS)
++        ah=r.flow.sha(a);folder=self.folder/'retry_fixture';folder.mkdir(mode=0o700)
++        def empty(root,paths,engine):return [dict(file=Path(p).name,lines=[]) for p in paths]
++        with patch.object(r.r6.platform,'system',return_value='Darwin'),patch.object(r.r6.platform,'machine',return_value='arm64'),patch.object(r.retry,'run_engine',side_effect=empty):
++            saved=r.retry.retry(ROOT,PHOTO,a,ah,folder/'retry',engine='apple')
++        self.assertEqual(saved,r.verified_retry(ROOT,folder,PHOTO.read_bytes(),a,ah))
++        pngs=list((folder/'retry').glob('*.png'));self.assertGreater(len(pngs),0)
++        p=pngs[0];data=p.read_bytes()
++        try:
++            p.write_bytes(b'changed')
++            with self.assertRaisesRegex(ValueError,'Retry profile changed'):
++                r.verified_retry(ROOT,folder,PHOTO.read_bytes(),a,ah)
++        finally:p.write_bytes(data)
++
++
++if __name__=='__main__':unittest.main()
+diff --git a/tools/collection_cohort_v709.py b/tools/collection_cohort_v709.py
+new file mode 100644
+index 0000000..80f0dd7
+--- /dev/null
++++ b/tools/collection_cohort_v709.py
+@@ -0,0 +1,286 @@
++"""CZ9 R7: freeze and aggregate an explicitly selected cohort of R6 sessions.
++
++Kept outside the recognition package so reporting does not change the R4/R6
++code anchor. No automatic approval, mutation, network access or native OCR.
++"""
++import argparse
++import json
++from pathlib import Path
++from statistics import mean
++from jarvis_hw import collection_holdout_v709 as r6
++from jarvis_hw import reference_curation_v709 as curator
++from jarvis_hw import curated_photo_review_v709 as r5
++from jarvis_hw import photo_retry_v709 as retry
++from jarvis_hw import photo_recognition_v705 as p705
++from jarvis_hw import apple_photo_flow_v424 as flow
++from jarvis_hw.evidence import FLAGS
++from jarvis_hw.transfer import hash_ok, write_new
++from jarvis_hw.workflow import digest, read_input
++
++SCHEMA = 'jarvis-collection-cohort-v709-r7'
++KINDS = ('operator_field_claim', 'test_fixture')
++FINISHED = (*r6.SEALED_FILES, 'result', 'assignment.json', 'retry',
++            'curated_photo_review.json', 'evaluation.json')
++KEYS = (*r6.STATES, 'known_name_total','top3_hits','exact_page_total',
++        'exact_page_correct','exact_page_wrong','exact_page_top3_hits')
++
++
++def tool_anchor():
++    return digest(read_input(Path(__file__).resolve()))
++
++
++def common_settings(protocol):
++    return {k:protocol[k] for k in ('index_sha256','bank_sha256','code_sha256',
++                                    'geometry_engine','wheel_engine','geometry_iou','methods')}
++
++
++def snapshot(session, protocol_hash, seal_hash, protocol, raw, truth):
++    parent = r5.parent_features(raw,curator.image(raw),protocol['source_group'],protocol['source_uri'])
++    return dict(session=str(Path(session).resolve(strict=True)), protocol_sha256=protocol_hash,
++                seal_sha256=seal_hash, source_sha256=protocol['source_sha256'],
++                truth_sha256=flow.sha(truth), manual_count=len(truth), provenance=parent)
++
++
++def check_cohort(entries):
++    if not isinstance(entries,list) or not 2 <= len(entries) <= 32:
++        raise ValueError('Select 2 to 32 sealed sessions before recognition')
++    if len({x['session'] for x in entries}) != len(entries):
++        raise ValueError('Repeated session path')
++    for i, current in enumerate(entries):
++        for other in entries[:i]:
++            if curator.related(current['provenance'],other['provenance']):
++                raise ValueError('Related collections, duplicate or near-duplicate photos in cohort')
++            if current['seal_sha256']==other['seal_sha256']:
++                raise ValueError('Repeated seal')
++
++
++def freeze(root, roster, out, *, sample_kind):
++    if sample_kind not in KINDS:
++        raise ValueError('Explicit field claim or test fixture required')
++    if not isinstance(roster,list) or not 2<=len(roster)<=32:
++        raise ValueError('Roster must contain 2 to 32 sessions')
++    snapshots=[];settings=None
++    for item in roster:
++        if not isinstance(item,dict) or set(item)!={'session','protocol_sha256','seal_sha256'}:
++            raise ValueError('Roster item schema')
++        session,p,raw,truth=r6.verify_seal(root,item['session'],item['protocol_sha256'],item['seal_sha256'])
++        current=common_settings(p)
++        if settings is not None and current!=settings:
++            raise ValueError('Sessions have different frozen settings or banks')
++        settings=current
++        snapshots.append(snapshot(session,item['protocol_sha256'],item['seal_sha256'],p,raw,truth))
++    check_cohort(snapshots)
++    destination=flow.external(root,out).resolve()
++    for entry in snapshots:
++        if destination.is_relative_to(Path(entry['session'])):
++            raise ValueError('Cohort must not modify a session')
++    frozen=dict(schema=SCHEMA,tool_sha256=tool_anchor(),sample_kind=sample_kind,
++                settings=settings,entries=snapshots,independence_verified=False,**FLAGS)
++    folder=flow.new_dir(root,out)
++    write_new(folder/'cohort.json',frozen)
++    return dict(cohort_sha256=flow.sha(frozen),sessions=len(snapshots),sample_kind=sample_kind,**FLAGS)
++
++
++def load_cohort(root,folder,expected):
++    folder=flow.exact(flow.external(root,folder),('cohort.json',))
++    cohort=flow.anchored(folder,'cohort.json',SCHEMA,expected)
++    if (cohort['tool_sha256']!=tool_anchor() or cohort['settings']['code_sha256']!=curator.code_anchor()
++            or cohort['settings']['methods']!=list(r6.METHODS)
++            or cohort['settings']['index_sha256']!=curator.INDEX_SHA
++            or cohort['settings']['geometry_iou']!=r6.MATCH_IOU
++            or cohort['sample_kind'] not in KINDS or cohort['independence_verified'] is not False):
++        raise ValueError('Cohort code, settings or sample classification mismatch')
++    check_cohort(cohort['entries'])
++    return folder,cohort
++
++
++def evaluation_hashes(cohort, receipts):
++    if not isinstance(receipts,list) or len(receipts)!=len(cohort['entries']):
++        raise ValueError('Every frozen session must have exactly one evaluation receipt')
++    result={}
++    for x in receipts:
++        if not isinstance(x,dict) or set(x)!={'session','evaluation_sha256'} or not hash_ok(x['evaluation_sha256']):
++            raise ValueError('Evaluation receipt schema')
++        session=str(Path(x['session']).resolve(strict=True))
++        if session in result: raise ValueError('Repeated evaluation receipt')
++        result[session]=x['evaluation_sha256']
++    if set(result)!={x['session'] for x in cohort['entries']}:
++        raise ValueError('Incomplete cohort or unplanned session')
++    return result
++
++
++def verified_retry(root, session, raw, a, ah):
++    folder=session/'retry'
++    jobs=retry.profile_plan(a,ah,raw)
++    rows=[row for row,_ in jobs]
++    flow.exact(folder,('plan.json','raw.json','retry_review.json',*(row['id']+'.png' for row in rows)))
++    plan=flow.local_json(folder/'plan.json')
++    if plan!=dict(schema=retry.SCHEMA,assignment_sha256=ah,rows=rows,**FLAGS):
++        raise ValueError('Retry plan mismatch')
++    for row,data in jobs:
++        if flow.local_bytes(folder/(row['id']+'.png'))!=data:
++            raise ValueError('Retry profile changed')
++    actual=flow.local_json(folder/'retry_review.json')
++    expected=retry.reconcile(a,ah,raw,rows,flow.local_json(folder/'raw.json'),Path(root)/retry.CAT)
++    expected.update(engine='apple',executed=bool(rows),native_runner_claim=bool(rows),
++                    native_origin_attested=False,independence_verified=False)
++    if actual!=expected:raise ValueError('Retry report replay mismatch')
++    return expected
++
++
++def verified_session(root, entry, settings, evaluation_hash):
++    session=flow.exact(flow.external(root,entry['session']),FINISHED)
++    protocol=flow.anchored(session,'protocol.json',r6.SCHEMA,entry['protocol_sha256'])
++    if common_settings(protocol)!=settings or protocol['independence_verified'] is not False:
++        raise ValueError('Frozen session settings mismatch')
++    folder,_,_,_=flow.verify_prepared(root,session/'prepared',protocol['prepared_sha256'])
++    raw=flow.local_bytes(folder/'source.image')
++    if digest(raw)!=protocol['source_sha256']:
++        raise ValueError('Source mismatch')
++    bank=r6.frozen_bank(root,protocol['index_path'],protocol['bank_folder'],protocol['bank_sha256'])
++    r6.verify_query(raw,bank,protocol['source_group'],protocol['source_uri'])
++    _,pages=curator.catalog(protocol['index_path'])
++    ref=flow.local_json(session/'reference.json'); truth=r6.resolve_truth(raw,ref,pages)
++    seal=flow.anchored(session,'seal.json',r6.SCHEMA,entry['seal_sha256'])
++    if seal!=dict(schema=r6.SCHEMA,protocol_sha256=entry['protocol_sha256'],
++                  reference_sha256=flow.sha(ref),truth_sha256=flow.sha(truth),
++                  independence_verified=False,**FLAGS):
++        raise ValueError('Sealed truth mismatch')
++    if snapshot(session,entry['protocol_sha256'],entry['seal_sha256'],protocol,raw,truth)!=entry:
++        raise ValueError('Session changed since cohort freeze')
++    evaluation=flow.anchored(session,'evaluation.json',r6.SCHEMA,evaluation_hash)
++    rr=flow.local_json(session/'result'/'result.json')
++    rr,d=flow.verify(root,folder,protocol['prepared_sha256'],session/'result',flow.sha(rr))
++    if rr['mode']!='native_runner':
++        raise ValueError('Native runner claim required')
++    a=flow.local_json(session/'assignment.json');ah=flow.sha(a)
++    expected_a,_=p705.build(d,rr['desk_sha256'],folder/'source.image',Path(root)/retry.CAT,Path(root)/retry.REFS)
++    if a!=expected_a or ah!=evaluation['assignment_sha256']:
++        raise ValueError('Assignment replay mismatch')
++    text=verified_retry(root,session,raw,a,ah)
++    report=flow.local_json(session/'curated_photo_review.json');rh=flow.sha(report)
++    if (rh!=evaluation['r5_report_sha256'] or report['code_sha256']!=settings['code_sha256']
++            or report['bank_sha256']!=settings['bank_sha256'] or report['retry_sha256']!=flow.sha(text)
++            or report['index_sha256']!=settings['index_sha256']
++            or report['geometry_engine']!=settings['geometry_engine'] or report['wheel_engine']!=settings['wheel_engine']
++            or report['source_group']!=protocol['source_group'] or report['source_uri']!=protocol['source_uri']
++            or report['known_or_near_development'] is not False):
++        raise ValueError('R5 report lineage mismatch')
++    textrows=r5.checked_retry(text,flow.sha(text),a,ah)
++    if any(row['retry_review']!=textrows[row['index']] for row in report['rows']):
++        raise ValueError('R5 retained OCR mismatch')
++    regenerated=r6.score(raw,a,ah,report,rh,truth,pages)
++    regenerated.update(protocol_sha256=entry['protocol_sha256'],seal_sha256=entry['seal_sha256'],
++                       native_runner_claim=True,native_origin_attested=False,
++                       bank_sha256=settings['bank_sha256'],reference_claim_sha256=flow.sha(truth))
++    if evaluation!=regenerated:
++        raise ValueError('Evaluation metrics or details mismatch')
++    return regenerated
++
++
++def integer(n):
++    return type(n) is int and n>=0
++
++
++def geometry_counts(g):
++    out={k:g[k] for k in ('manual_count','detector_count','matched','missed','ambiguous_references')}
++    for k in ('extra_detections','ambiguous_detections'):
++        ids=g[k]
++        if not isinstance(ids,list) or any(type(i) is not int or i<=0 for i in ids) or len(set(ids))!=len(ids):
++            raise ValueError('Invalid geometry detection IDs')
++        out[k]=len(ids)
++    if set(g['extra_detections'])&set(g['ambiguous_detections']):
++        raise ValueError('Overlapping detection categories')
++    if (not all(integer(n) for n in out.values()) or
++            out['manual_count']!=out['matched']+out['missed']+out['ambiguous_references'] or
++            out['detector_count']!=out['matched']+out['extra_detections']+out['ambiguous_detections']):
++        raise ValueError('Invalid geometry partition')
++    return out
++
++
++def method_counts(m,total):
++    if set(m)!=set(KEYS) or not all(integer(x) for x in m.values()):
++        raise ValueError('Invalid method counts')
++    if (sum(m[k] for k in r6.STATES)!=total or m['known_name_total']!=total-m['unknown_reference']
++            or not m['correct']<=m['top3_hits']<=m['known_name_total']
++            or m['exact_page_total']>m['known_name_total']
++            or m['exact_page_correct']+m['exact_page_wrong']>m['exact_page_total']
++            or not m['exact_page_correct']<=m['exact_page_top3_hits']<=m['exact_page_total']):
++        raise ValueError('Inconsistent method denominators')
++    return dict(m)
++
++
++def rate(n,d):
++    return n/d if d else None
++
++
++def method_rates(m):
++    known=m['known_name_total']; proposed=m['correct']+m['wrong']
++    return dict(top1_all_known=rate(m['correct'],known),
++                top3_all_known=rate(m['top3_hits'],known),
++                top1_when_proposed=rate(m['correct'],proposed),
++                proposal_coverage=rate(proposed,known),
++                exact_page_top1=rate(m['exact_page_correct'],m['exact_page_total']),
++                exact_page_top3=rate(m['exact_page_top3_hits'],m['exact_page_total']))
++
++
++def equal_weight_rates(rows):
++    out={}
++    for key in rows[0]:
++        valid=[x[key] for x in rows if x[key] is not None]
++        out[key]=dict(value=mean(valid) if valid else None,collections=len(valid))
++    return out
++
++
++def summarize(evaluations):
++    if not evaluations:raise ValueError('No verified sessions')
++    geos=[geometry_counts(x['geometry']) for x in evaluations]
++    total={k:sum(g[k] for g in geos) for k in geos[0]}
++    geometry=dict(counts=total,matched_fraction_of_manual=rate(total['matched'],total['manual_count']),
++                  matched_fraction_of_detected=rate(total['matched'],total['detector_count']))
++    methods={}
++    for method in r6.METHODS:
++        counts=[method_counts(x['metrics'][method],g['manual_count']) for x,g in zip(evaluations,geos)]
++        summed={k:sum(m[k] for m in counts) for k in KEYS}
++        methods[method]=dict(counts=summed,card_weighted=method_rates(summed),
++                             collection_weighted=equal_weight_rates([method_rates(m) for m in counts]))
++    return dict(geometry=geometry,methods=methods)
++
++
++def aggregate(root,folder,cohort_hash,receipts):
++    folder,cohort=load_cohort(root,folder,cohort_hash)
++    anchors=evaluation_hashes(cohort,receipts)
++    results=[];per_collection=[]
++    for entry in cohort['entries']:
++        result=verified_session(root,entry,cohort['settings'],anchors[entry['session']])
++        results.append(result)
++        per_collection.append(dict(session=entry['session'],source_sha256=entry['source_sha256'],
++                                   evaluation_sha256=anchors[entry['session']],geometry=result['geometry'],
++                                   methods=result['metrics'],bank=result['bank']))
++    # Only complete cohorts are reported; any failed or missing session aborts.
++    summary=summarize(results)
++    output=dict(schema=SCHEMA,cohort_sha256=cohort_hash,tool_sha256=tool_anchor(),
++                sample_kind=cohort['sample_kind'],status='fixture_only' if cohort['sample_kind']=='test_fixture' else 'operator_claim_only',
++                sessions=len(results),settings=cohort['settings'],summary=summary,collections=per_collection,
++                native_origin_attested=False,independence_verified=False,accuracy_independently_verified=False,
++                related_source_check='declared_group_uri_exact_pixels_bytes_and_rotated_dhash',
++                uncertainty_intervals_available=False,visual_rankings_reexecuted=False,**FLAGS)
++    write_new(folder/'aggregate.json',output)
++    return dict(aggregate_sha256=flow.sha(output),sessions=len(results),status=output['status'],
++                geometry=summary['geometry'],**FLAGS)
++
++
++def main(argv=None):
++    p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)
++    f=sub.add_parser('freeze')
++    for name in ('root','roster','cohort'):f.add_argument(name)
++    f.add_argument('--sample-kind',choices=KINDS,required=True)
++    a=sub.add_parser('aggregate')
++    for name in ('root','cohort','cohort_hash','receipts'):a.add_argument(name)
++    q=p.parse_args(argv)
++    result=(freeze(q.root,flow.external_json(q.roster),q.cohort,sample_kind=q.sample_kind)
++            if q.cmd=='freeze' else aggregate(q.root,q.cohort,q.cohort_hash,flow.external_json(q.receipts)))
++    print(json.dumps(result,ensure_ascii=False))
++
++
++if __name__=='__main__':main()

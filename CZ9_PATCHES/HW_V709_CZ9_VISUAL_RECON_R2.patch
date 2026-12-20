@@ -1,0 +1,420 @@
+From 14624772cf41411a4e6ccd705f1c16b5e289259a Mon Sep 17 00:00:00 2001
+From: JOANNA CZ9 <joanna@local.invalid>
+Date: Fri, 18 Dec 2026 10:14:15 +0100
+Subject: [PATCH] CZ9 V709 reconstruct independent visual geometry and
+ provisional ranking
+
+---
+ jarvis_hw/photo_visual_v709.py  | 212 ++++++++++++++++++++++++++++++++
+ tests/test_photo_visual_v709.py | 180 +++++++++++++++++++++++++++
+ 2 files changed, 392 insertions(+)
+ create mode 100644 jarvis_hw/photo_visual_v709.py
+ create mode 100644 tests/test_photo_visual_v709.py
+
+diff --git a/jarvis_hw/photo_visual_v709.py b/jarvis_hw/photo_visual_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..db69d62c9a0a0fba89ef3a22ff68369b7632e752
+--- /dev/null
++++ b/jarvis_hw/photo_visual_v709.py
+@@ -0,0 +1,212 @@
++"""CZ9 R2 reconstruction, not the lost original. Visual evidence, never automatic identity."""
++import argparse
++import copy
++import io
++import json
++from pathlib import Path
++from PIL import Image
++from . import apple_photo_flow_v424 as flow, photo_retry_v709 as retry
++from . import card_regions_v437 as regions, straighten_v445 as straighten
++from . import curation_v510 as curation, reference_quality_v585 as quality
++from . import review_v454 as review, rank_v474 as rank, bank_v525 as cache
++from .evidence import FLAGS
++from .transfer import hash_ok, write_new
++from .workflow import digest, read_input
++
++SCHEMA='jarvis-photo-visual-v709-cz9-r2'
++BANK_SHA='38c46a39fa36addd82103761487be219fd7673cccd21781220f58cc8fe41a3cc'
++ENGINES=('v695','scipy_reconstruction')
++
++def blue_labels(im, engine):
++    """V695 or explicit SciPy reconstruction of its HSV/component approach."""
++    if engine not in ENGINES:raise ValueError('Explicit geometry engine required')
++    w,h=im.size
++    if w*h>24_000_000 or min(w,h)<100:raise ValueError('Unsupported image size')
++    if engine=='v695':
++        import numpy as np
++        from . import card_ocr_v695 as original
++        array=np.ascontiguousarray(np.array(im.convert('RGB'))[:,:,::-1])
++        return original.label_regions(array,original.detect(array))
++    # Pillow HSV hue 0..255 approximates OpenCV hue 0..179, not bit-identical.
++    import numpy as np
++    from scipy import ndimage
++    hsv=np.asarray(im.convert('HSV'))
++    hue,sat,val=(hsv[:,:,i] for i in range(3))
++    mask=(hue>=125)&(hue<=178)&(sat>=80)&(val>=40)
++    k=max(3,round(w*.008))|1
++    mask=ndimage.maximum_filter(mask,size=k,mode='constant',cval=0)
++    mask=ndimage.minimum_filter(mask,size=k,mode='constant',cval=1)
++    labels,n=ndimage.label(mask,structure=np.ones((3,3),dtype=bool))
++    areas=np.bincount(labels.ravel())
++    boxes=[]
++    for i,sl in enumerate(ndimage.find_objects(labels),1):
++        if sl is None:continue
++        y,x=sl;bw=x.stop-x.start;bh=y.stop-y.start
++        if areas[i]<h*w*.002 or bw<w*.07 or bh<bw*.35 or bh>bw*1.5:continue
++        boxes.append((x.start,y.start,bw,bh))
++        if len(boxes)>100:raise ValueError('Local proposal limit')
++    found=[]
++    for x,y,bw,bh in sorted(boxes,key=lambda b:(b[1],b[0])):
++        l=max(0,x-round(bw*.13));r=min(w,x+round(bw*.85))
++        t=min(h,y+round(bw*.87));b=min(h,y+round(bw*1.18))
++        if r>l and b>t:found.append(dict(blue_box=[x,y,bw,bh],label_box=[l,t,r,b]))
++    return found
++
++def valid_px(box,size):
++    w,h=size
++    return (isinstance(box,(tuple,list)) and len(box)==4 and
++            all(type(x) is int for x in box) and 0<=box[0]<box[2]<=w and 0<=box[1]<box[3]<=h)
++
++def local_geometry(im,engine):
++    rows=[];w,h=im.size
++    labels=blue_labels(im,engine)
++    if len(labels)>100:raise ValueError('Local proposal limit')
++    for num,row in enumerate(labels,1):
++        x,y,bw,bh=row['blue_box'];l,t,r,b=row['label_box']
++        if not valid_px([x,y,x+bw,y+bh],im.size) or not valid_px([l,t,r,b],im.size):
++            raise ValueError('Invalid local geometry')
++        # Union header and implied label extent; conservative rectangular hypothesis.
++        uncut=[min(x-round(bw*.13),l),y,max(x+bw,r),max(y+bh,y+round(bw*1.18))]
++        box=[max(0,uncut[0]),max(0,uncut[1]),min(w,uncut[2]),min(h,uncut[3])]
++        if not valid_px(box,im.size):raise ValueError('Invalid alternative')
++        rows.append(dict(id=f'L{num:04d}',box=box,blue_box=[x,y,bw,bh],label_box=[l,t,r,b],
++                         clipped=(uncut!=box or box[0]==0 or box[1]==0 or box[2]==w or box[3]==h)))
++    return rows
++
++def area(b):
++    return (b[2]-b[0])*(b[3]-b[1])
++
++def intersection(a,b):
++    return max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
++
++def overlaps(a,b):
++    n=intersection(a,b)
++    return n/(area(a)+area(b)-n),n/min(area(a),area(b))
++
++def link_geometry(cards,local,size):
++    """No mutation of detector output or physical count. Competing regions stay ambiguous."""
++    if len(cards)>100 or len(local)>100:raise ValueError('Geometry limit')
++    ids=set();lids=set()
++    for c in cards:
++        if type(c.get('index')) is not int or c['index']<=0 or c['index'] in ids or not valid_px(c['pixel_box'],size):
++            raise ValueError('Invalid baseline geometry')
++        ids.add(c['index'])
++    for row in local:
++        if not isinstance(row.get('id'),str) or row['id'] in lids or not valid_px(row['box'],size) or type(row.get('clipped')) is not bool:
++            raise ValueError('Invalid alternative geometry')
++        lids.add(row['id'])
++    hits={}
++    for row in local:
++        hits[row['id']]=[dict(card_index=c['index'],iou=iou,coverage=cover)
++                         for c in cards for iou,cover in [overlaps(row['box'],c['pixel_box'])] if cover>=.20]
++    output=[]
++    for row in local:
++        h=hits[row['id']];r=copy.deepcopy(row)
++        competing_local=[x['id'] for x in local if x['id']!=row['id'] and overlaps(x['box'],row['box'])[1]>=.20]
++        # Another proposal hitting the same baseline card is competition even if the proposals barely overlap.
++        competing_card=[other for other,hs in hits.items() if other!=row['id'] and
++                        {x['card_index'] for x in h}&{x['card_index'] for x in hs}]
++        linked=None
++        if row['clipped'] or competing_local or competing_card or len(h)>1:
++            state='ambiguous_local'
++        elif not h:
++            state='unmatched_review'
++        elif h[0]['iou']>=.5:
++            state='matched_alternative';linked=h[0]['card_index']
++        else:state='ambiguous_local'
++        r.update(hits=h,competing_local=sorted(set(competing_local+competing_card)),state=state,
++                 card_index=linked,physical_geometry_verified=False)
++        output.append(r)
++    return output
++
++def anchored_bank(raw,expected,query):
++    if not hash_ok(expected) or digest(raw)!=expected:raise ValueError('Bank anchor mismatch')
++    # reject duplicate keys and excess records before decoding; V454 always clears review status.
++    source=flow.parse_json(raw)
++    if not isinstance(source,list) or len(source)>64:raise ValueError('Bank limit')
++    for row in source:
++        if not isinstance(row,dict) or not isinstance(row.get('image'),str) or not isinstance(row.get('source'),str) or not row['source'].strip():
++            raise ValueError('Bank row schema')
++    refs=review.load_bank(raw)
++    kept,diag=curation.prepare(query,refs)
++    _,metrics=quality.catalog(refs)
++    # This bank only contains provisional records. A future curator must use a separate validated workflow.
++    eligible=sum(not quality.flags(metrics[r['sha256']]) and r['reviewed'] is True for r in kept)
++    kept_ids={id(r) for r in kept}
++    details=[dict(sha256=r['sha256'],parent_sha256=r['parent_sha256'],source=r['source'],
++                  variant_label=r['variant'],metrics=metrics[r['sha256']],
++                  issues=quality.flags(metrics[r['sha256']])+['reference_unreviewed'],
++                  retained=id(r) in kept_ids,reviewed=False) for r in refs]
++    return refs,kept,metrics,dict(diag,eligible_reviewed=eligible,reviewed_count=sum(r['reviewed'] is True for r in refs),
++                                  references=details)
++
++def png(im):
++    stream=io.BytesIO();im.save(stream,'PNG');return stream.getvalue()
++
++def diagnostic_crop(im,box):
++    if not valid_px(box,im.size):raise ValueError('Crop geometry')
++    card,angle=straighten.straighten(im.crop(tuple(box)))
++    crop=regions.lower_card(card,(0,0,card.width,card.height)).convert('RGB')
++    if min(crop.size)<2:raise ValueError('Tiny visual crop')
++    return crop,angle
++
++def compare_crop(im,box,kept,metrics,parent):
++    crop,angle=diagnostic_crop(im,box);raw=png(crop)
++    # Exact normalized pixel identity is excluded per query crop as well as full source.
++    filtered,diag=curation.prepare(raw,kept)
++    ranking=rank.search(crop,rank.prepare(filtered),parent)
++    ranking=quality.annotate(ranking,metrics)
++    if any(c['reviewed'] is not False for c in ranking['candidates']):raise ValueError('Unexpected review status')
++    return dict(box=list(box),angle=angle,crop_sha256=digest(raw),size=list(crop.size),
++                excluded_crop_parent=diag['excluded_parent'],excluded_crop_pixels=diag['excluded_pixels'],
++                ranking=ranking,confirmed=False),raw
++
++def build(raw,assignment,assignment_hash,bank_raw,bank_hash,*,engine):
++    im=retry.checked_assignment(assignment,assignment_hash,raw)
++    baseline=assignment['cards']
++    local=link_geometry(baseline,local_geometry(im,engine),im.size)
++    refs,kept,metrics,bank_diag=anchored_bank(bank_raw,bank_hash,raw)
++    by_card={r['card_index']:r for r in local if r['state']=='matched_alternative'}
++    results=[];crops={}
++    with cache.scope():
++        for c in baseline:
++            index=c['index'];b,braw=compare_crop(im,c['pixel_box'],kept,metrics,digest(raw))
++            crops[f'C{index:04d}_base.png']=braw; alt=None
++            if index in by_card:
++                alt,araw=compare_crop(im,by_card[index]['box'],kept,metrics,digest(raw))
++                crops[f'C{index:04d}_local.png']=araw
++            def first(part):
++                if not part or not part['ranking']['candidates']:return None
++                return part['ranking']['candidates'][0]['variant']
++            name=first(b);other=first(alt)
++            ocr=c['name_review']['preferred_review_name']
++            results.append(dict(index=index,name_review=copy.deepcopy(c['name_review']),
++                                variant_options=copy.deepcopy(c['variant_options']),base=b,alternative=alt,
++                                first_name_agreement=(name.casefold()==other.casefold()) if name and other else None,
++                                base_ocr_name_agreement=retry.old.equal_name(name,ocr) if name and ocr else None,
++                                alternative_ocr_name_agreement=retry.old.equal_name(other,ocr) if other and ocr else None,
++                                visual_name_promoted=False,confirmed=False))
++    result=dict(schema=SCHEMA,source_sha256=digest(raw),assignment_sha256=assignment_hash,
++                bank_sha256=bank_hash,size=list(im.size),engine=engine,bank=bank_diag,
++                geometry=local,rows=results,baseline_count=len(baseline),
++                physical_geometry_verified=False,visual_names_promoted=0,**FLAGS)
++    return result,crops
++
++def run(photo,assignment,assignment_hash,bank,bank_hash,out,*,root,engine):
++    raw=read_input(photo);a=flow.external_json(assignment)
++    report,crops=build(raw,a,assignment_hash,read_input(bank),bank_hash,engine=engine)
++    target=flow.new_dir(root,out)
++    for name,data in crops.items():flow.write_blob(target/name,data)
++    write_new(target/'visual_review.json',report)
++    return dict(report=str(target/'visual_review.json'),report_sha256=flow.sha(report),
++                crops=len(crops),geometry_engine=engine,**FLAGS)
++
++def main(argv=None):
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('root');parser.add_argument('photo');parser.add_argument('assignment')
++    parser.add_argument('assignment_hash');parser.add_argument('bank');parser.add_argument('bank_hash')
++    parser.add_argument('out');parser.add_argument('--geometry-engine',choices=ENGINES,required=True)
++    q=parser.parse_args(argv)
++    print(json.dumps(run(q.photo,q.assignment,q.assignment_hash,q.bank,q.bank_hash,q.out,root=q.root,engine=q.geometry_engine),ensure_ascii=False))
++
++if __name__=='__main__':main()
+diff --git a/tests/test_photo_visual_v709.py b/tests/test_photo_visual_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7881c611ea53327165e3304394c3d3ba28ed7d30
+--- /dev/null
++++ b/tests/test_photo_visual_v709.py
+@@ -0,0 +1,180 @@
++"""CZ9 R2: synthetic geometry, provisional bank, real historical replay, no holdout claim."""
++import base64
++import copy
++import importlib.util
++import io
++import json
++import os
++import tempfile
++import unittest
++import zipfile
++from collections import Counter
++from pathlib import Path
++from unittest.mock import patch
++from PIL import Image, ImageDraw
++from jarvis_hw import photo_visual_v709 as v
++from jarvis_hw import photo_recognition_v705 as p, scale_v441 as detector
++
++ROOT=Path(__file__).resolve().parents[2]
++E=Path(os.environ.get('HW_V705_EVIDENCE','/nonexistent'))
++PHOTO=Path(os.environ.get('HW_V705_PHOTO','/nonexistent'))
++BANK=ROOT/'HOT_WHEELS_V104_PREVIEW'/'references454.json'
++ARCH=ROOT/'PRZEKAZANIE_HW4_R3/TEST_KOLEKCJI/JARVIS_V304_TEST_KOLEKCJI_51.zip'
++ANCHOR='806297fa6e837c923206bfdeba28b4c581bd54ad3865ee3d63b6d5bc2c90bfb2'
++ARCH_SHA='8f5ecf2b13ac50363fd8b54f0dd7ecc25c3e5fb389f36cb93fe23713d65bbce7'
++
++def local(i,box,clipped=False):
++    return dict(id=str(i),box=box,clipped=clipped)
++def card(i,box):
++    return dict(index=i,pixel_box=box)
++def fixture():
++    im=Image.new('RGB',(800,600),'#eeeeee');d=ImageDraw.Draw(im)
++    # Authored physical extents, independent of detector; blue upper region + off-white lower portion.
++    ground=[[20,40,205,235],[265,50,405,195],[473,30,715,280],[70,300,335,575]]
++    for b in ground:d.rectangle(b,fill='#fafaf5')
++    for b in [(40,40,200,140),(280,50,400,125),(500,30,710,160),(100,300,330,450)]:d.rectangle(b,fill='#0074cc')
++    return im,ground
++
++class Geometry(unittest.TestCase):
++    def test_synthetic_four_scales(self):
++        im,ground=fixture();rows=v.local_geometry(im,'scipy_reconstruction')
++        self.assertEqual(len(rows),4)
++        match=v.link_geometry([card(i,b) for i,b in enumerate(ground,1)],rows,im.size)
++        self.assertEqual({x['card_index'] for x in match},set(range(1,5)))
++        self.assertTrue(all(x['state']=='matched_alternative' and x['hits'][0]['iou']>=.5 for x in match))
++        print('SYNTHETIC_4',len(detector.detect(im)['boxes']),'base',len(rows),'local',min(x['hits'][0]['iou'] for x in match),'min IoU')
++    def test_competing_card_and_local(self):
++        cards=[card(1,[10,10,110,110]),card(2,[100,10,200,110])]
++        rows=[local(1,[10,10,110,110]),local(2,[12,12,108,108]),local(3,[80,20,130,100])]
++        result=v.link_geometry(cards,rows,[220,150])
++        self.assertTrue(all(x['state']=='ambiguous_local' and x['card_index'] is None for x in result))
++    def test_unmatched_and_clipped(self):
++        result=v.link_geometry([card(1,[0,0,50,50])],
++            [local(1,[60,60,100,100]),local(2,[0,0,50,50],True)],(100,100))
++        self.assertEqual([x['state'] for x in result],['unmatched_review','ambiguous_local'])
++    def test_low_iou_overlap_and_invalid(self):
++        c=[card(1,[0,0,100,100])]
++        row=v.link_geometry(c,[local(1,[60,60,120,120])],(120,120))[0]
++        self.assertEqual(row['state'],'ambiguous_local')
++        with self.assertRaises(ValueError):v.link_geometry(c,[local(1,[0,0,121,120])],(120,120))
++        with self.assertRaises(ValueError):v.link_geometry(c,[local(1,[0,0,50,50]),local(1,[50,50,100,100])],(120,120))
++    def test_explicit_engine(self):
++        im,_=fixture()
++        with self.assertRaises(ValueError):v.blue_labels(im,'auto')
++        if importlib.util.find_spec('cv2') is None:
++            with self.assertRaises(ModuleNotFoundError):v.local_geometry(im,'v695')
++        else:
++            self.assertEqual(len(v.local_geometry(im,'v695')),4)
++
++class Bank(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.raw=BANK.read_bytes()
++        cls.query=v.png(Image.new('RGB',(100,100),'gray'))
++    def test_actual_bank(self):
++        refs,kept,metrics,d=v.anchored_bank(self.raw,v.BANK_SHA,self.query)
++        self.assertEqual(len(refs),8);self.assertEqual(d['input_pixels'],224512)
++        self.assertEqual(d['reviewed_count'],0);self.assertEqual(d['eligible_reviewed'],0)
++        self.assertEqual(len(metrics),8);self.assertEqual(len(kept),8)
++        self.assertEqual(len(d['references']),8)
++        self.assertTrue(all(x['retained'] and 'reference_unreviewed' in x['issues'] for x in d['references']))
++    def test_anchor_and_tampered_ref(self):
++        with self.assertRaises(ValueError):v.anchored_bank(self.raw,'0'*64,self.query)
++        rows=json.loads(self.raw);rows[0]['sha256']='0'*64
++        raw=json.dumps(rows).encode()
++        with self.assertRaises(ValueError):v.anchored_bank(raw,v.digest(raw),self.query)
++    def test_provenance_and_review_gate(self):
++        rows=json.loads(self.raw)
++        # Controlled fixture: deliberately label references as from this query, not historical source.
++        for r in rows:r.update(parent_sha256=v.digest(self.query),reviewed=True)
++        raw=json.dumps(rows).encode()
++        refs,kept,metrics,d=v.anchored_bank(raw,v.digest(raw),self.query)
++        self.assertEqual(d['excluded_parent'],8)
++        self.assertEqual(kept,[]);self.assertTrue(all(r['reviewed'] is False for r in refs))
++        self.assertTrue(all(not x['retained'] for x in d['references']))
++    def test_pixel_exclusion_reencoded(self):
++        im=Image.new('RGB',(64,64),'red')
++        a=v.png(im);buf=io.BytesIO();im.save(buf,'BMP');b=buf.getvalue()
++        row=dict(image=base64.b64encode(b).decode(),sha256=v.digest(b),parent_sha256='1'*64,source='fixture',variant='fixture',reviewed=True)
++        raw=json.dumps([row]).encode()
++        refs,kept,metrics,d=v.anchored_bank(raw,v.digest(raw),a)
++        self.assertEqual(d['excluded_pixels'],1);self.assertFalse(kept)
++    def test_crop_pixel_exclusion(self):
++        im,_=fixture();b=[20,40,205,235]
++        crop,_=v.diagnostic_crop(im,b);buf=io.BytesIO();crop.save(buf,'BMP');raw=buf.getvalue()
++        row=dict(image=raw,sha256=v.digest(raw),parent_sha256='1'*64,source='fixture',variant='fixture',reviewed=False)
++        _,metrics=v.quality.catalog([row])
++        report,data=v.compare_crop(im,b,[row],metrics,'2'*64)
++        self.assertEqual(report['excluded_crop_parent'],0)
++        self.assertEqual(report['excluded_crop_pixels'],1)
++        self.assertFalse(report['ranking']['candidates'])
++        self.assertEqual(report['crop_sha256'],v.digest(data))
++
++@unittest.skipUnless(E.is_dir() and PHOTO.is_file(),'Explicit development evidence required')
++class Replay(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        d,h=p.replay_desk(E,PHOTO,ANCHOR)
++        cls.a,_=p.build(d,h,PHOTO,ROOT/v.retry.CAT,ROOT/v.retry.REFS)
++        cls.h=v.flow.sha(cls.a);cls.raw=PHOTO.read_bytes()
++        cls.before=copy.deepcopy(cls.a)
++        cls.tmp=tempfile.TemporaryDirectory()
++        path=Path(cls.tmp.name)
++        a=path/'assignment.json';a.write_text(json.dumps(cls.a))
++        cls.receipt=v.run(PHOTO,a,cls.h,BANK,v.BANK_SHA,path/'result',root=ROOT,engine='scipy_reconstruction')
++        cls.report=v.flow.local_json(path/'result/visual_review.json')
++        cls.out=path/'result'
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++    def test_real_preserves_names_and_variants(self):
++        self.assertEqual(self.a,self.before)
++        self.assertEqual(len(self.report['rows']),9)
++        self.assertEqual(sum(r['name_review']['preferred_review_name'] is not None for r in self.report['rows']),4)
++        for c,r in zip(self.a['cards'],self.report['rows']):
++            self.assertEqual(c['name_review'],r['name_review'])
++            self.assertEqual(c['variant_options'],r['variant_options'])
++            self.assertFalse(r['visual_name_promoted'])
++            self.assertFalse(r['confirmed'])
++        self.assertEqual(self.report['visual_names_promoted'],0)
++        self.assertFalse(self.report['variant_confirmed'])
++        self.assertEqual(self.receipt['report_sha256'],v.flow.sha(self.report))
++    def test_actual_geometry_and_ranking(self):
++        report=self.report
++        self.assertEqual(len(report['geometry']),9)
++        states=Counter(x['state'] for x in report['geometry'])
++        self.assertEqual(states,Counter(matched_alternative=5,ambiguous_local=4))
++        base=Counter(x['base']['ranking']['reason'] for x in report['rows'])
++        alt=Counter(x['alternative']['ranking']['reason'] for x in report['rows'] if x['alternative'])
++        self.assertEqual(base,Counter(weak=8,provisional=1))
++        self.assertEqual(alt,Counter(weak=5))
++        self.assertTrue(all(x['first_name_agreement'] is False for x in report['rows'] if x['alternative']))
++        for row in report['rows']:
++            for key,tag in [('base','base'),('alternative','local')]:
++                part=row[key]
++                if part is None:continue
++                path=self.out/f"C{row['index']:04d}_{tag}.png"
++                self.assertEqual(v.digest(path.read_bytes()),part['crop_sha256'])
++                for candidate,evidence in zip(part['ranking']['candidates'],part['ranking']['reference_quality_evidence']):
++                    self.assertFalse(candidate['reviewed'])
++                    self.assertIn('reference_unreviewed',evidence['issues'])
++        self.assertEqual(len(list(self.out.glob('*.png'))),14)
++        print('REAL_REPLAY',dict(states),dict(base),dict(alt),'agreement 0/5',self.receipt['report_sha256'])
++    def test_assignment_tamper(self):
++        a=copy.deepcopy(self.a);a['cards'][0]['pixel_box'][0]+=1
++        with self.assertRaises(ValueError):v.build(self.raw,a,self.h,BANK.read_bytes(),v.BANK_SHA,engine='scipy_reconstruction')
++    def test_v304_three_development_images(self):
++        self.assertEqual(v.digest(ARCH.read_bytes()),ARCH_SHA)
++        rows=[]
++        with zipfile.ZipFile(ARCH) as z:
++            for n in ('01.png','05.png','09.png'):
++                with Image.open(io.BytesIO(z.read(n))) as src:im=src.convert('RGB')
++                bas=detector.detect(im)['boxes']
++                loc=v.local_geometry(im,'scipy_reconstruction')
++                links=v.link_geometry([card(i,list(b)) for i,b in enumerate(bas,1)],loc,im.size)
++                rows.append((n,len(bas),len(loc),dict(Counter(x['state'] for x in links))))
++                self.assertTrue(all(not r['physical_geometry_verified'] for r in links))
++        self.assertEqual(len(rows),3)
++        print('V304_GEOMETRY',rows)
++
++if __name__=='__main__':unittest.main()
+-- 
+2.56.1
+

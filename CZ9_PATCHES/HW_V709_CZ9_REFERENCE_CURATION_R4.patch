@@ -1,0 +1,607 @@
+From ceb33339c41770ebf0f8f57eb448b098a0293d9e Mon Sep 17 00:00:00 2001
+From: JOANNA CZ9 <joanna@local.invalid>
+Date: Fri, 18 Dec 2026 10:37:32 +0100
+Subject: [PATCH] CZ9 V709 curated references and sealed leakage-aware model
+ evaluation
+
+---
+ jarvis_hw/reference_curation_v709.py  | 397 ++++++++++++++++++++++++++
+ tests/test_reference_curation_v709.py | 182 ++++++++++++
+ 2 files changed, 579 insertions(+)
+ create mode 100644 jarvis_hw/reference_curation_v709.py
+ create mode 100644 tests/test_reference_curation_v709.py
+
+diff --git a/jarvis_hw/reference_curation_v709.py b/jarvis_hw/reference_curation_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..077603516f7315e1c4ed4b998975bd2a4c38323a
+--- /dev/null
++++ b/jarvis_hw/reference_curation_v709.py
+@@ -0,0 +1,397 @@
++"""CZ9 R4: local curated reference bank and leakage-aware model-ranking experiment."""
++import argparse
++import base64
++import html
++import io
++import json
++import zipfile
++from pathlib import Path
++from urllib.parse import urlsplit,unquote
++from PIL import Image,ImageOps
++from . import apple_photo_flow_v424 as flow, photo_retry_v709 as retry
++from . import photo_visual_v709 as visual, reference_quality_v585 as quality
++from . import holdout_protocol_v110 as holdout, rank_v474 as rank, body_v438 as body
++from .evidence import FLAGS
++from .transfer import hash_ok,write_new
++from .rank import identity_tokens
++from .workflow import digest,read_input
++from .monitor_config_v140 import private_dir
++
++SCHEMA='jarvis-curated-references-v709-r4'
++INDEX_SHA='70654062cc30e4301a0fdcc54a6707daaa1bc5157b8b253f9efd0e86f23cfe1e'
++CAT_SHA={'V25':'902a8ca1a2f24dd3b49a92760d9a89dd1a69b00ae387b9a45e68a6a8f86051db',
++         'V26':'a888c55000b768ac762546dd5f65b2951318510bbfae3287979023f0a14638b0'}
++MODULE_SHA={'fandom_acquire_v709.py':'943c3cb2b1a30b6f8fbb4689eb44833410eecfb6e6b52c4f3d88be862aa506b4',
++            'fandom_bank_v709.py':'ebf2cd63cbcf539624c95a210faffb1fabafb2bf54a6e7416b1f9442dcd8c2b0',
++            'fandom_batch_v709.py':'b4d9feb7cc6ae510881593ad2525ffa40a69d968842b2b3b158812c6901bcefe'}
++MAX_ROWS=16
++LICENSES={'https://creativecommons.org/licenses/by/4.0/','https://creativecommons.org/licenses/by-sa/4.0/',
++          'https://creativecommons.org/licenses/by/3.0/','https://creativecommons.org/licenses/by-sa/3.0/',
++          'https://creativecommons.org/publicdomain/zero/1.0/'}
++
++def text_ok(value,limit=500):
++    return isinstance(value,str) and 1<=len(value.strip())<=limit and len(value)<=limit
++
++def catalog(path):
++    raw=read_input(path)
++    if digest(raw)!=INDEX_SHA:raise ValueError('Catalog index byte anchor mismatch')
++    idx=flow.parse_json(raw)
++    if idx['schema']!='jarvis-fandom-index-v709' or idx['catalog_sha256']!=CAT_SHA:raise ValueError('Catalog identity')
++    rows=idx['rows'];mapping={}
++    for r in rows:
++        pid=r['page_id']
++        if not hash_ok(pid) or pid!=digest(r['source'].encode()) or pid in mapping:
++            raise ValueError('Invalid page identity')
++        mapping[pid]=r
++    return idx,mapping
++
++def find_model(index_path,name):
++    if not text_ok(name,200):raise ValueError('Model lookup text')
++    _,pages=catalog(index_path);key=identity_tokens(name)
++    return [dict(page_id=p['page_id'],name=p['name'],revision=p['revision'],source=p['source'])
++            for p in pages.values() if key and p['scope']=='eligible' and identity_tokens(p['name'])==key]
++
++def local_manifest(index_path,source_root,files,name,source_group,author,rights_evidence):
++    matches=find_model(index_path,name)
++    if not matches:raise ValueError('No exact eligible page; look up the catalog spelling')
++    if not isinstance(files,list) or not 1<=len(files)<=MAX_ROWS or len(set(files))!=len(files):
++        raise ValueError('Explicit local photo selection required')
++    _,pages=catalog(index_path);rows=[]
++    for f in files:
++        raw=safe_input(source_root,f);image(raw)
++        item=dict(file=f,source_kind='operator_photo',source_uri='operator-photo:'+f,
++                  source_group=source_group,author=author,rights_basis='operator_permission',rights_evidence=rights_evidence,
++                  candidate_page_ids=[p['page_id'] for p in matches],crop_box=None,expected_parent_sha256=digest(raw))
++        rows.append(normalize_item(item,pages))
++    return rows
++
++def code_anchor():
++    # Entire executable package, including dependencies; changes require a fresh session.
++    package=Path(__file__).resolve().parent
++    return flow.sha({p.name:digest(read_input(p)) for p in sorted(package.glob('*.py'))})
++
++def safe_input(root,relative):
++    root=Path(root).resolve(strict=True)
++    if not isinstance(relative,str) or not text_ok(relative,1000):raise ValueError('Source path')
++    path=Path(relative)
++    if path.is_absolute() or any(q in ('..','.') for q in path.parts):raise ValueError('Source path escape')
++    p=root
++    for part in path.parts:
++        p=p/part
++        if p.is_symlink():raise ValueError('Symlink source refused')
++    if not p.resolve(strict=True).is_relative_to(root):raise ValueError('Source path escape')
++    return read_input(p)
++
++def image(raw):
++    if not raw or len(raw)>12_000_000:raise ValueError('Image bytes')
++    with Image.open(io.BytesIO(raw)) as src:
++        if src.format not in ('JPEG','WEBP','PNG') or src.width*src.height>24_000_000 or getattr(src,'n_frames',1)!=1:
++            raise ValueError('Image format or dimensions')
++        im=ImageOps.exif_transpose(src).convert('RGB')
++    if min(im.size)<32:raise ValueError('Image too small')
++    return im
++
++def pixels(im):
++    return digest(str(im.size).encode()+im.tobytes())
++
++def describe(raw,box=None):
++    im=image(raw)
++    b=[0,0,*im.size] if box is None else box
++    if not visual.valid_px(b,im.size):raise ValueError('Crop geometry')
++    crop=im.crop(tuple(b));data=visual.png(crop)
++    if min(crop.size)<32:raise ValueError('Crop too small')
++    q=quality.measure(data);issues=quality.flags(q)
++    if body.features(crop) is None:issues.append('reference_body_features_missing')
++    return dict(parent_sha256=digest(raw),parent_pixel_sha256=pixels(im),parent_fingerprints=holdout.fingerprints(raw),
++                parent_size=list(im.size),crop_box=list(b),sha256=digest(data),pixel_sha256=pixels(crop),
++                fingerprints=holdout.fingerprints(data),size=list(crop.size),quality=q,quality_issues=issues),data
++
++def verified_commons():
++    here=Path(__file__).resolve().parent
++    for name,h in MODULE_SHA.items():
++        if digest(read_input(here/name))!=h:raise ValueError('Original Commons module anchor mismatch')
++    from . import fandom_batch_v709 as batch
++    return batch
++
++def commons_manifest(index,root,selection):
++    batch=verified_commons()
++    inv=batch.collect(index,root)
++    if inv['problems']:raise ValueError('Inventory integrity problems')
++    if not isinstance(selection,list) or len(selection)>MAX_ROWS:raise ValueError('Explicit selection limit')
++    found={r['sha256']:r for r in inv['rows']};out=[];seen=set()
++    for item in selection:
++        if not isinstance(item,dict) or set(item)!={'sha256','crop_box','source_group'} or item['sha256'] not in found or item['sha256'] in seen:
++            raise ValueError('Invalid selection')
++        seen.add(item['sha256']);r=found[item['sha256']]
++        out.append(dict(file=r['file'],source_kind='commons',source_uri=r['image_source'],source_group=item['source_group'],
++                        author=r['author'],rights_basis=r['rights_basis'],rights_evidence=r['rights_evidence'],
++                        candidate_page_ids=r['candidate_page_ids'],crop_box=item['crop_box'],
++                        expected_parent_sha256=r['sha256']))
++    return out,dict(candidates=len(inv['rows']),attempted_batches=inv['attempted_batches'],problems=0)
++
++def normalize_item(item,pages):
++    fields={'file','source_kind','source_uri','source_group','author','rights_basis','rights_evidence','candidate_page_ids','crop_box','expected_parent_sha256'}
++    if not isinstance(item,dict) or set(item)!=fields:raise ValueError('Manifest item fields')
++    for key in ('file','source_uri','source_group','author','rights_basis','rights_evidence'):
++        if not text_ok(item[key],1000):raise ValueError('Missing source or rights detail')
++    if item['source_kind'] not in ('operator_photo','commons'):raise ValueError('Source kind')
++    if item['source_kind']=='commons':
++        u=urlsplit(item['source_uri'])
++        if u.scheme!='https' or u.netloc!='commons.wikimedia.org' or item['rights_basis'] not in LICENSES:
++            raise ValueError('Commons provenance')
++    elif item['rights_basis']!='operator_permission':
++        raise ValueError('Operator photo permission claim required')
++    if item['expected_parent_sha256'] is not None and not hash_ok(item['expected_parent_sha256']):
++        raise ValueError('Invalid expected source hash')
++    ids=item['candidate_page_ids']
++    if not isinstance(ids,list) or not 1<=len(ids)<=64 or len(set(ids))!=len(ids) or any(p not in pages or pages[p]['scope']!='eligible' for p in ids):
++        raise ValueError('Exact eligible catalog page IDs required')
++    return dict(item,candidate_page_ids=sorted(ids))
++
++def development_fingerprints():
++    root=Path(__file__).resolve().parents[2]
++    path=root/'PRZEKAZANIE_HW4_R3/TEST_KOLEKCJI/JARVIS_V304_TEST_KOLEKCJI_51.zip'
++    raw=read_input(path)
++    if digest(raw)!='8f5ecf2b13ac50363fd8b54f0dd7ecc25c3e5fb389f36cb93fe23713d65bbce7':
++        raise ValueError('Development archive anchor mismatch')
++    known=set(holdout.known_hashes())|{retry.DEV_HASH};fps=set(retry.DEV_FPS)
++    with zipfile.ZipFile(io.BytesIO(raw)) as z:
++        for i in range(1,11):
++            pic=z.read(f'{i:02d}.png')
++            known.add(digest(pic));fps.update(holdout.fingerprints(pic))
++    return known,fps
++
++def intake(index_path,source_root,manifest,role,bank_hash=None):
++    if role not in ('bank','holdout'):raise ValueError('Role')
++    if (role=='bank' and bank_hash is not None) or (role=='holdout' and not hash_ok(bank_hash)):
++        raise ValueError('Holdout must bind already sealed bank')
++    if not isinstance(manifest,list) or len(manifest)>MAX_ROWS:raise ValueError('Manifest limit')
++    known,known_fps=development_fingerprints() if role=='holdout' else (set(),set())
++    _,pages=catalog(index_path);root=Path(source_root).resolve(strict=True)
++    rows=[];images={};total=0
++    for num,item in enumerate(manifest,1):
++        m=normalize_item(item,pages);raw=safe_input(root,m['file'])
++        if role=='holdout':
++            if digest(raw) in known or any((a^b).bit_count()<=5 for a in holdout.fingerprints(raw) for b in known_fps):
++                raise ValueError('Known or similar development image')
++        info,crop=describe(raw,m['crop_box'])
++        if m['expected_parent_sha256'] and m['expected_parent_sha256']!=info['parent_sha256']:
++            raise ValueError('Parent source changed')
++        total+=info['parent_size'][0]*info['parent_size'][1]
++        if total>48_000_000 or len(crop)>12_000_000:raise ValueError('Aggregate input or crop limit')
++        ident=f'R{num:04d}'
++        row=dict(id=ident,manifest=m,**info)
++        if any(row['pixel_sha256']==p['pixel_sha256'] for p in rows):raise ValueError('Repeated crop pixels')
++        rows.append(row);images[ident+'.png']=crop
++    doc=dict(schema=SCHEMA,role=role,source_root=str(root),index_sha256=INDEX_SHA,code_sha256=code_anchor(),
++             rows=rows,holdout_bank_hash=bank_hash,independence_verified=False,**FLAGS)
++    return doc,images
++
++def template(prepared):
++    return dict(schema=SCHEMA,prepared_sha256=flow.sha(prepared),decisions=[
++        dict(id=r['id'],sha256=r['sha256'],reviewer='',note='',page_id=None,
++             rights_reviewed=False,rights_note='',model_reviewed=False,model_note='',
++             variant_reviewed=False,variant_label=None,variant_note='') for r in prepared['rows']])
++
++def panel(prepared,pages,images):
++    esc=lambda x:html.escape(str(x),quote=True)
++    model=template(prepared);cards=[]
++    for row in prepared['rows']:
++        ident=row['id'];m=row['manifest']
++        im=image(images[ident+'.png']);im.thumbnail((560,380))
++        buf=io.BytesIO();im.save(buf,'JPEG',quality=82)
++        src='data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()
++        opts=''.join(f'<option value="{esc(p)}">{esc(pages[p]["name"])} ({esc(pages[p]["revision"])})</option>' for p in m['candidate_page_ids'])
++        cards.append(f'''<article data-id="{ident}"><h2>{ident}</h2><img src="{src}" alt="Kadr samochodu">
++<p>{esc(m['source_uri'])}<br>Autor: {esc(m['author'])}<br>Podstawa praw: {esc(m['rights_basis'])}<br>Dowód: {esc(m['rights_evidence'])}</p>
++<p>Problemy jakości: {esc(', '.join(row['quality_issues']) or 'Brak wykrytych')}</p>
++<label>Osoba sprawdzająca <input data-key="reviewer"></label><label>Uwagi <textarea data-key="note"></textarea></label>
++<label><input type="checkbox" data-key="rights_reviewed"> Sprawdziłem prawa</label><label>Dowód praw <textarea data-key="rights_note"></textarea></label>
++<label>Model <select data-key="page_id"><option value="">Nierozstrzygnięty</option>{opts}</select></label>
++<label><input type="checkbox" data-key="model_reviewed"> Sprawdziłem model</label><label>Dowód modelu <textarea data-key="model_note"></textarea></label>
++<label><input type="checkbox" data-key="variant_reviewed"> Osobno sprawdziłem wariant</label>
++<label>Oznaczenie wariantu <input data-key="variant_label"></label><label>Dowód wariantu <textarea data-key="variant_note"></textarea></label></article>''')
++    data=json.dumps(model,ensure_ascii=True).replace('<','\\u003c')
++    return ('''<!doctype html><html lang="pl"><meta charset="utf-8"><title>R4: Kuracja zdjęć</title>
++<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
++<style>body{font:16px system-ui;max-width:920px;margin:24px auto;padding:12px}article{border:1px solid #ccc;padding:16px;margin:16px 0;border-radius:8px}img{max-width:100%;height:auto}label{display:block;margin:5px 0}textarea{display:block;width:90%}button{padding:10px;font:inherit}</style>
++<h1>Ręczna weryfikacja referencji</h1><p>Zaznacz tylko rzeczywiście sprawdzone pozycje. Nazwa, wariant i prawa wymagają odrębnych dowodów. Brak zaznaczenia oznacza brak zatwierdzenia. Żadna sugestia rankingu nie jest tutaj pokazywana.</p>'''
++        +(''.join(cards) if cards else '<p>Brak zdjęć. Brak możliwości oceny.</p>')+
++        '''<button id="save">Zapisz decyzje JSON</button><script>const data='''+data+''';
++document.getElementById('save').onclick=()=>{
++for(const a of document.querySelectorAll('article')){const d=data.decisions.find(x=>x.id===a.dataset.id);
++for(const e of a.querySelectorAll('[data-key]')){const k=e.dataset.key;d[k]=e.type==='checkbox'?e.checked:(['page_id','variant_label'].includes(k)?(e.value.trim()||null):e.value.trim());}}
++const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='decisions.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
++</script></html>''').encode()
++
++def prepare(root,index_path,source_root,manifest,role,out,*,bank_folder=None,bank_hash=None):
++    if role=='holdout':
++        if bank_folder is None:raise ValueError('Sealed bank folder required before holdout')
++        _,sealed=verify_sealed(root,index_path,bank_folder,bank_hash)
++        if sealed['role']!='bank':raise ValueError('Wrong sealed role')
++    elif bank_folder is not None or bank_hash is not None:raise ValueError('Bank binding only for holdout')
++    doc,images=intake(index_path,source_root,manifest,role,bank_hash)
++    _,pages=catalog(index_path);folder=flow.new_dir(root,out)
++    for name,data in images.items():flow.write_blob(folder/name,data)
++    write_new(folder/'prepared.json',doc);write_new(folder/'decision_template.json',template(doc))
++    flow.write_blob(folder/'review.html',panel(doc,pages,images))
++    return dict(prepared_sha256=flow.sha(doc),count=len(doc['rows']),panel=str(folder/'review.html'),**FLAGS)
++
++def verify_prepared(root,index_path,folder,expected):
++    folder=private_dir(flow.external(root,folder))
++    prepared=flow.local_json(folder/'prepared.json')
++    if not hash_ok(expected) or flow.sha(prepared)!=expected:raise ValueError('Prepared hash mismatch')
++    regenerated,images=intake(index_path,prepared['source_root'],[r['manifest'] for r in prepared['rows']],prepared['role'],prepared['holdout_bank_hash'])
++    if regenerated!=prepared:raise ValueError('Prepared sources, index or code changed')
++    for name,data in images.items():
++        if flow.local_bytes(folder/name)!=data:raise ValueError('Stored crop changed')
++    return prepared,images
++
++def apply_decisions(prepared,decision,pages):
++    if not isinstance(decision,dict) or set(decision)!={'schema','prepared_sha256','decisions'} or decision['schema']!=SCHEMA or decision['prepared_sha256']!=flow.sha(prepared):
++        raise ValueError('Decision anchor mismatch')
++    specs={r['id']:r for r in prepared['rows']};seen=set();rows=[]
++    required=set(template(dict(prepared,rows=prepared['rows'][:1]))['decisions'][0]) if specs else set()
++    if not isinstance(decision['decisions'],list) or len(decision['decisions'])!=len(specs):raise ValueError('Explicit decision for every row required')
++    for d in decision['decisions']:
++        if not isinstance(d,dict) or set(d)!=required or d['id'] not in specs or d['id'] in seen:raise ValueError('Decision fields')
++        r=specs[d['id']];seen.add(d['id'])
++        if d['sha256']!=r['sha256'] or not text_ok(d['reviewer'],200) or not text_ok(d['note'],1000):
++            raise ValueError('Reviewer, note and exact crop required')
++        for field in ('rights','model','variant'):
++            flag=d[field+'_reviewed'];note=d[field+'_note']
++            if type(flag) is not bool or not isinstance(note,str) or len(note)>1000 or (flag and not text_ok(note,1000)):
++                raise ValueError('Separate evidence required')
++        if d['model_reviewed']:
++            if d['page_id'] not in r['manifest']['candidate_page_ids'] or d['page_id'] not in pages:raise ValueError('Exact model page required')
++        elif d['page_id'] is not None:raise ValueError('Unreviewed model must remain unset')
++        if d['variant_reviewed']:
++            if not d['model_reviewed'] or not text_ok(d['variant_label'],200):raise ValueError('Variant requires separate model and evidence')
++        elif d['variant_label'] is not None:raise ValueError('Unreviewed variant must remain unset')
++        eligible=d['rights_reviewed'] and d['model_reviewed'] and not r['quality_issues']
++        rows.append(dict(id=r['id'],decision=d,model_name=pages[d['page_id']]['name'] if d['model_reviewed'] else None,
++                         reference_eligible=eligible,operator_claim_only=True,variant_auto_confirmed=False))
++    return dict(schema=SCHEMA,role=prepared['role'],prepared_sha256=flow.sha(prepared),decision_sha256=flow.sha(decision),
++                rows=sorted(rows,key=lambda r:r['id']),holdout_bank_hash=prepared['holdout_bank_hash'],independence_verified=False,**FLAGS)
++
++def seal(root,index_path,folder,expected,decision):
++    prepared,_=verify_prepared(root,index_path,folder,expected);_,pages=catalog(index_path)
++    sealed=apply_decisions(prepared,decision,pages);folder=Path(folder)
++    write_new(folder/'decisions.json',decision);write_new(folder/'sealed.json',sealed)
++    return dict(sealed_sha256=flow.sha(sealed),eligible=sum(r['reference_eligible'] for r in sealed['rows']),**FLAGS)
++
++def verify_sealed(root,index_path,folder,expected):
++    folder=private_dir(flow.external(root,folder))
++    sealed=flow.local_json(folder/'sealed.json')
++    if not hash_ok(expected) or flow.sha(sealed)!=expected:raise ValueError('Sealed hash mismatch')
++    prepared,images=verify_prepared(root,index_path,folder,sealed['prepared_sha256']);_,pages=catalog(index_path)
++    if apply_decisions(prepared,flow.local_json(folder/'decisions.json'),pages)!=sealed:raise ValueError('Sealed decision mismatch')
++    by_id={r['id']:r for r in prepared['rows']}
++    return [(by_id[r['id']],r,images[r['id']+'.png']) for r in sealed['rows']],sealed
++
++def related(a,b):
++    # declared related sources, exact pixels/bytes, transformed near fingerprints (conservative, not exhaustive)
++    ma,mb=a['manifest'],b['manifest']
++    if ma['source_group'].strip().casefold()==mb['source_group'].strip().casefold():return True
++    if ma['source_uri']==mb['source_uri']:return True
++    if ma.get('source_kind')==mb.get('source_kind')=='commons':
++        if unquote(urlsplit(ma['source_uri']).path).replace('_',' ').casefold()==unquote(urlsplit(mb['source_uri']).path).replace('_',' ').casefold():return True
++    if {a['sha256'],a['parent_sha256'],a['pixel_sha256'],a['parent_pixel_sha256']}&{b['sha256'],b['parent_sha256'],b['pixel_sha256'],b['parent_pixel_sha256']}:return True
++    return any((x^y).bit_count()<=5 for x in a['fingerprints']+a['parent_fingerprints'] for y in b['fingerprints']+b['parent_fingerprints'])
++
++def groups(rows):
++    parents=list(range(len(rows)))
++    def find(i):
++        while parents[i]!=i:i=parents[i]
++        return i
++    for i,a in enumerate(rows):
++        for j,b in enumerate(rows[:i]):
++            if related(a,b):parents[find(i)]=find(j)
++    return [find(i) for i in range(len(rows))]
++
++def coarse(raw):
++    im=image(raw).resize((8,8),Image.Resampling.BOX)
++    return tuple(x/255 for x in im.tobytes())
++
++def evaluate(root,index_path,bank_folder,bank_hash,query_folder,query_hash):
++    bank,bs=verify_sealed(root,index_path,bank_folder,bank_hash)
++    query,qs=verify_sealed(root,index_path,query_folder,query_hash)
++    if bs['role']!='bank' or qs['role']!='holdout' or qs['holdout_bank_hash']!=bank_hash:raise ValueError('Separate bank and holdout roles and frozen bank required')
++    _,pages=catalog(index_path);allrows=bank+query
++    group=groups([x[0] for x in allrows]);blocked=set(group[len(bank):]);eligible=[];excluded=0;seen=set()
++    # Entire connected components excluded, including rejected bridge rows.
++    for i,(r,d,raw) in enumerate(bank):
++        if not d['reference_eligible']:continue
++        if group[i] in blocked:excluded+=1;continue
++        if r['pixel_sha256'] in seen:raise ValueError('Duplicate bank pixels')
++        seen.add(r['pixel_sha256'])
++        eligible.append(dict(image=raw,sha256=r['sha256'],parent_sha256=r['parent_sha256'],variant=d['decision']['page_id'],
++                             source=r['manifest']['source_uri'],reviewed=False))
++    # Do not train or tune on the holdout; methods use identical allowable bank.
++    records=rank.prepare(eligible);desc=[coarse(x['image']) for x in eligible]
++    present={r['variant'] for r in eligible};details=[];query_groups=set()
++    for i,(r,d,raw) in enumerate(query):
++        dec=d['decision']
++        if not (dec['rights_reviewed'] and dec['model_reviewed']):continue
++        query_groups.add(group[len(bank)+i]);pid=dec['page_id'];hints=[];opts=[]
++        if not r['quality_issues'] and eligible:
++            q=coarse(raw);by={}
++            for rec,v in zip(eligible,desc):
++                key=rec['variant'];score=sum(abs(a-b) for a,b in zip(q,v))/len(q)
++                if key not in by or score<by[key]:by[key]=score
++            hints=sorted(by,key=lambda k:(by[k],k))[:3]
++            opts=[x['variant'] for x in rank.search(image(raw),records,r['parent_sha256'])['candidates']]
++        details.append(dict(id=r['id'],expected_page_id=pid,expected_name=pages[pid]['name'],expected_present=pid in present,
++                            coarse=hints,visual=opts,coarse_names=[pages[k]['name'] for k in hints],visual_names=[pages[k]['name'] for k in opts],quality_blocked=bool(r['quality_issues']),variant_evaluated=False,
++                            candidates_confirmed=False))
++    def metrics(which):
++        return dict(total=len(details),expected_in_bank=sum(x['expected_present'] for x in details),
++                    top1=sum(bool(x[which]) and x[which][0]==x['expected_page_id'] for x in details),
++                    top3=sum(x['expected_page_id'] in x[which] for x in details),
++                    wrong_top1=sum(bool(x[which]) and x[which][0]!=x['expected_page_id'] for x in details),
++                    no_candidate=sum(not x[which] for x in details))
++    return dict(schema=SCHEMA,bank_hash=bank_hash,holdout_hash=query_hash,bank_refs=len(eligible),excluded_related=excluded,
++                holdout_reviewed=len(details),holdout_groups=len(query_groups),status='diagnostic_only' if details and eligible else 'not_evaluable',
++                metrics={k:metrics(k) for k in ('coarse','visual')},rows=details,independence_verified=False,
++                variant_metrics_available=False,rights_legally_verified=False,**FLAGS)
++
++def legacy_audit(bank_path):
++    raw=read_input(bank_path);refs,kept,metrics,d=visual.anchored_bank(raw,visual.BANK_SHA,visual.png(Image.new('RGB',(64,64),'gray')))
++    return dict(input_references=len(refs),reviewed_eligible=0,source_groups=len({r['parent_sha256'] for r in refs}),
++                reason='legacy_reference_requires_original_source_and_separate_review',**FLAGS)
++
++def main(argv=None):
++    p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)
++    for cmd in ('prepare-local','prepare-commons'):
++        x=sub.add_parser(cmd)
++        for field in ('root','index','source','manifest','role','out'):x.add_argument(field)
++        x.add_argument('--bank-folder');x.add_argument('--bank-hash')
++    x=sub.add_parser('seal')
++    for field in ('root','index','folder','prepared_hash','decisions'):x.add_argument(field)
++    x=sub.add_parser('evaluate')
++    for field in ('root','index','bank','bank_hash','holdout','holdout_hash','out'):x.add_argument(field)
++    x=sub.add_parser('legacy-audit');x.add_argument('bank')
++    x=sub.add_parser('find-model');x.add_argument('index');x.add_argument('name')
++    x=sub.add_parser('local-template')
++    for field in ('index','source','name','source_group','author','rights_evidence','out'):x.add_argument(field)
++    x.add_argument('--photo',action='append',required=True)
++    a=p.parse_args(argv)
++    if a.cmd in ('prepare-local','prepare-commons'):
++        manifest=flow.external_json(a.manifest)
++        if a.cmd=='prepare-commons':
++            idx,_=catalog(a.index);manifest,_=commons_manifest(idx,a.source,manifest)
++        elif any(r.get('source_kind')!='operator_photo' for r in manifest):raise ValueError('Use prepare-commons for Commons')
++        result=prepare(a.root,a.index,a.source,manifest,a.role,a.out,bank_folder=a.bank_folder,bank_hash=a.bank_hash)
++    elif a.cmd=='seal':result=seal(a.root,a.index,a.folder,a.prepared_hash,flow.external_json(a.decisions))
++    elif a.cmd=='evaluate':
++        result=evaluate(a.root,a.index,a.bank,a.bank_hash,a.holdout,a.holdout_hash)
++        out=flow.new_dir(a.root,a.out);write_new(out/'evaluation.json',result)
++    elif a.cmd=='find-model':result=find_model(a.index,a.name)
++    elif a.cmd=='local-template':
++        result=local_manifest(a.index,a.source,a.photo,a.name,a.source_group,a.author,a.rights_evidence)
++        path=Path(a.out);private_dir(path.parent);write_new(path,result)
++        result=dict(manifest=str(path),count=len(result),**FLAGS)
++    else:result=legacy_audit(a.bank)
++    print(json.dumps(result,ensure_ascii=False))
++
++if __name__=='__main__':main()
+diff --git a/tests/test_reference_curation_v709.py b/tests/test_reference_curation_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b81a980ba10f7a01d5643ae189be1e348f3f711
+--- /dev/null
++++ b/tests/test_reference_curation_v709.py
+@@ -0,0 +1,182 @@
++"""CZ9 R4: real index/legacy bank, synthetic local photos and mocked Commons transport."""
++import copy
++import json
++import os
++import random
++import tempfile
++import unittest
++from pathlib import Path
++from urllib.parse import parse_qs,urlsplit
++from PIL import Image,ImageDraw
++from jarvis_hw import reference_curation_v709 as r
++
++ROOT=Path(__file__).resolve().parents[2]
++INDEX=Path(os.environ.get('HW_CURATION_INDEX',str(ROOT.parents[1]/'pilot_fix/catalog_index.json')))
++LEGACY=ROOT/'HOT_WHEELS_V104_PREVIEW/references454.json'
++DEV=Path(os.environ.get('HW_V705_PHOTO',str(ROOT.parent/'base/ZDJECIE_TESTOWE/collection_01.webp')))
++
++def fixture(seed):
++    rng=random.Random(seed);im=Image.new('RGB',(240,120),'#d0d0d0');d=ImageDraw.Draw(im)
++    for _ in range(24):
++        x=rng.randint(0,225);y=rng.randint(0,108);c=tuple(rng.randint(80,225) for _ in range(3));d.rectangle((x,y,x+14,y+11),fill=c)
++    d.polygon([(20,55),(55,32),(160,32),(195,54),(220,58),(222,89),(20,89)],fill=('#b32628' if seed%2 else '#195bc0'))
++    for x in (61,180):d.ellipse((x-13,74,x+13,100),fill='black')
++    return r.visual.png(im)
++
++class Curate(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.idx,cls.pages=r.catalog(INDEX)
++        cls.ids=[x['page_id'] for x in cls.idx['rows'] if x['scope']=='eligible'][:3]
++    def setUp(self):
++        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
++        self.root=Path(self.temp.name);self.source=self.root/'source';self.source.mkdir()
++    def item(self,seed,pid,group,raw=None):
++        name=f'photo{seed}.png';(self.source/name).write_bytes(fixture(seed) if raw is None else raw)
++        return dict(file=name,source_kind='operator_photo',source_uri=f'fixture photo {seed}',source_group=group,
++                    author='test fixture',rights_basis='operator_permission',rights_evidence='synthetic only',
++                    candidate_page_ids=[pid],crop_box=None,expected_parent_sha256=None)
++    def prepare(self,items,name='bank',role='bank',**kw):
++        path=self.root/name
++        receipt=r.prepare(ROOT,INDEX,self.source,items,role,path,**kw)
++        return path,receipt['prepared_sha256']
++    def approved(self,folder,variant=False):
++        prepared=r.flow.local_json(folder/'prepared.json');d=r.template(prepared)
++        for row,x in zip(prepared['rows'],d['decisions']):
++            x.update(reviewer='synthetic fixture',note='not real approval',rights_reviewed=True,rights_note='generated fixture',
++                     model_reviewed=True,page_id=row['manifest']['candidate_page_ids'][0],model_note='fixture label')
++            if variant:x.update(variant_reviewed=True,variant_label='synthetic variant',variant_note='separate fixture evidence')
++        return d
++    def seal(self,folder,h,variant=False):
++        return r.seal(ROOT,INDEX,folder,h,self.approved(folder,variant))['sealed_sha256']
++    def test_real_catalog_and_legacy(self):
++        self.assertEqual(len(self.idx['rows']),6645)
++        self.assertEqual(sum(x['scope']=='eligible' for x in self.idx['rows']),3682)
++        a=r.legacy_audit(LEGACY)
++        self.assertEqual(a['input_references'],8);self.assertEqual(a['reviewed_eligible'],0);self.assertEqual(a['source_groups'],1)
++        p=self.root/'wrong.json';p.write_bytes(INDEX.read_bytes()+b' ')
++        with self.assertRaises(ValueError):r.catalog(p)
++    def test_exact_lookup_local_manifest(self):
++        name=self.pages[self.ids[0]]['name']
++        i=self.item(1,self.ids[0],'g1')
++        matches=r.find_model(INDEX,name)
++        self.assertIn(self.ids[0],{x['page_id'] for x in matches})
++        rows=r.local_manifest(INDEX,self.source,[i['file']],name,'fixture group','fixture','generated fixture')
++        self.assertEqual(rows[0]['expected_parent_sha256'],r.digest((self.source/i['file']).read_bytes()))
++        self.assertIn(self.ids[0],rows[0]['candidate_page_ids'])
++        self.assertFalse(r.find_model(INDEX,'definitely-not-a-catalog-model-zx'))
++    def test_path_guard_and_source_hash(self):
++        i=self.item(1,self.ids[0],'g1');i['file']='../outside.png'
++        with self.assertRaises(ValueError):r.intake(INDEX,self.source,[i],'bank')
++        i=self.item(1,self.ids[0],'g1');i['expected_parent_sha256']='0'*64
++        with self.assertRaises(ValueError):r.intake(INDEX,self.source,[i],'bank')
++    def test_separate_review_and_variant(self):
++        p,h=self.prepare([self.item(1,self.ids[0],'g1')])
++        prepared=r.flow.local_json(p/'prepared.json')
++        d=self.approved(p);d['decisions'][0]['variant_reviewed']=True
++        with self.assertRaises(ValueError):r.apply_decisions(prepared,d,self.pages)
++        d=self.approved(p);d['decisions'][0]['rights_note']=''
++        with self.assertRaises(ValueError):r.apply_decisions(prepared,d,self.pages)
++        d=self.approved(p);d['decisions'][0]['page_id']=self.ids[1]
++        with self.assertRaises(ValueError):r.apply_decisions(prepared,d,self.pages)
++        h2=self.seal(p,h,variant=True)
++        rows,sealed=r.verify_sealed(ROOT,INDEX,p,h2)
++        self.assertTrue(rows[0][1]['decision']['variant_reviewed'])
++        self.assertTrue(rows[0][1]['operator_claim_only'])
++        self.assertFalse(sealed['variant_confirmed'])
++        self.assertEqual(rows[0][1]['model_name'],self.pages[self.ids[0]]['name'])
++        self.assertFalse(rows[0][1]['variant_auto_confirmed'])
++    def test_unreviewed_and_quality_block(self):
++        p,h=self.prepare([self.item(1,self.ids[0],'g1',r.visual.png(Image.new('RGB',(240,120),'gray')))])
++        s=self.seal(p,h);rows,_=r.verify_sealed(ROOT,INDEX,p,s)
++        self.assertFalse(rows[0][1]['reference_eligible'])
++        self.assertIn('reference_low_contrast',rows[0][0]['quality_issues'])
++    def test_tamper_source_crop_and_decision(self):
++        item=self.item(1,self.ids[0],'g1');p,h=self.prepare([item])
++        raw=(self.source/item['file']).read_bytes()
++        (self.source/item['file']).write_bytes(fixture(2))
++        with self.assertRaises(ValueError):r.verify_prepared(ROOT,INDEX,p,h)
++        (self.source/item['file']).write_bytes(raw)
++        crop=p/'R0001.png';data=crop.read_bytes();crop.write_bytes(fixture(3))
++        with self.assertRaises(ValueError):r.verify_prepared(ROOT,INDEX,p,h)
++        crop.write_bytes(data)
++        s=self.seal(p,h);dec=r.flow.local_json(p/'decisions.json');dec['decisions'][0]['note']='changed'
++        (p/'decisions.json').write_text(json.dumps(dec))
++        with self.assertRaises(ValueError):r.verify_sealed(ROOT,INDEX,p,s)
++    def test_duplicate_and_crop(self):
++        i=self.item(1,self.ids[0],'g1')
++        with self.assertRaises(ValueError):r.intake(INDEX,self.source,[i,dict(i,source_group='other')],'bank')
++        i['crop_box']=[0,0,180,120];doc,images=r.intake(INDEX,self.source,[i],'bank')
++        self.assertEqual(doc['rows'][0]['size'],[180,120])
++        self.assertEqual(r.digest(images['R0001.png']),doc['rows'][0]['sha256'])
++    def test_panel_safe(self):
++        i=self.item(1,self.ids[0],'g1');i['author']='<script>bad</script>'
++        p,h=self.prepare([i])
++        panel=(p/'review.html').read_text()
++        self.assertIn('&lt;script&gt;bad&lt;/script&gt;',panel)
++        self.assertNotIn('<script>bad</script>',panel)
++        self.assertIn('variant_reviewed',panel)
++        self.assertNotIn('preferred_review_name',panel)
++    def test_empty_commons_offline(self):
++        inv=self.root/'commons';inv.mkdir()
++        items,diag=r.commons_manifest(self.idx,inv,[])
++        self.assertEqual(items,[]);self.assertEqual(diag['candidates'],0)
++        p,h=r.prepare(ROOT,INDEX,inv,items,'bank',self.root/'empty')['panel'],None
++        self.assertIn('Brak zdjęć',Path(p).read_text())
++    def test_empty_bank_and_holdout_not_evaluable(self):
++        p,h=self.prepare([]);bank=self.seal(p,h)
++        q,qh=self.prepare([],name='empty_query',role='holdout',bank_folder=p,bank_hash=bank)
++        query=self.seal(q,qh)
++        report=r.evaluate(ROOT,INDEX,p,bank,q,query)
++        self.assertEqual(report['status'],'not_evaluable')
++        self.assertEqual(report['bank_refs'],0)
++        self.assertEqual(report['holdout_reviewed'],0)
++        self.assertFalse(report['independence_verified'])
++    def test_commons_fixture_provenance(self):
++        inv=self.root/'commons';batch=r.verified_commons();raw=fixture(1)
++        def transport(url,limit,contact):
++            q=parse_qs(urlsplit(url).query)
++            if 'srsearch' in q:return json.dumps({'query':{'search':[{'title':'File:fixture.png'}]}}).encode()
++            if 'titles' in q:
++                info={'size':len(raw),'mime':'image/png','descriptionurl':'https://commons.wikimedia.org/wiki/File:fixture.png','url':'https://upload.wikimedia.org/wikipedia/commons/a/a0/fixture.png','extmetadata':{'LicenseUrl':{'value':'https://creativecommons.org/licenses/by/4.0/'},'Artist':{'value':'fixture'}}}
++                return json.dumps({'query':{'pages':[{'title':q['titles'][0],'imageinfo':[info]}]}}).encode()
++            return raw
++        batch.run_batch(self.idx,inv,1,'fixture contact',transport,0)
++        items,diag=r.commons_manifest(self.idx,inv,[dict(sha256=r.digest(raw),crop_box=None,source_group='fixture origin')])
++        self.assertEqual(diag['candidates'],1)
++        self.assertEqual(items[0]['expected_parent_sha256'],r.digest(raw))
++        rec=r.prepare(ROOT,INDEX,inv,items,'bank',self.root/'commons_session')
++        self.assertEqual(rec['count'],1)
++    def test_known_development_and_bank_freeze(self):
++        p,h=self.prepare([self.item(1,self.ids[0],'g1')]);bank=self.seal(p,h)
++        with self.assertRaises(ValueError):self.prepare([],name='query',role='holdout')
++        i=self.item(20,self.ids[0],'dev',DEV.read_bytes())
++        with self.assertRaisesRegex(ValueError,'development'):
++            self.prepare([i],name='query',role='holdout',bank_folder=p,bank_hash=bank)
++    def test_transitive_group(self):
++        def row(group,uri,pix):
++            h=r.digest(pix.encode());return dict(manifest=dict(source_group=group,source_uri=uri),sha256=h,parent_sha256=h,pixel_sha256=h,parent_pixel_sha256=h,fingerprints=[0 if pix=='a' else (2**64-1)],parent_fingerprints=[])
++        a=row('g1','a','a');b=row('g1','b','b');c=row('g2','b','c')
++        self.assertEqual(len(set(r.groups([a,b,c]))),1)
++    def test_reencoded_near(self):
++        a,_=r.describe(fixture(1));im=r.image(fixture(1));buf=__import__('io').BytesIO();im.save(buf,'JPEG',quality=90)
++        b,_=r.describe(buf.getvalue())
++        a['manifest']=dict(source_group='a',source_uri='local a');b['manifest']=dict(source_group='b',source_uri='local b')
++        self.assertTrue(r.related(a,b))
++    def test_full_sealed_model_ranking(self):
++        p,h=self.prepare([self.item(1,self.ids[0],'shared'),self.item(2,self.ids[1],'b'),self.item(3,self.ids[0],'c')])
++        bank=self.seal(p,h)
++        q,qh=self.prepare([self.item(4,self.ids[1],'shared'),self.item(5,self.ids[0],'q2')],name='query',role='holdout',bank_folder=p,bank_hash=bank)
++        query=self.seal(q,qh)
++        report=r.evaluate(ROOT,INDEX,p,bank,q,query)
++        self.assertEqual(report['status'],'diagnostic_only');self.assertEqual(report['excluded_related'],1)
++        self.assertEqual(report['bank_refs'],2);self.assertEqual(report['holdout_reviewed'],2)
++        self.assertEqual(report['metrics']['coarse']['total'],2)
++        self.assertEqual(report['metrics']['visual']['total'],2)
++        self.assertTrue(all(x['visual'] for x in report['rows']))
++        self.assertFalse(report['independence_verified']);self.assertFalse(report['variant_metrics_available'])
++        print('FIXTURE_RANKING',report['metrics'],'related excluded',report['excluded_related'])
++        p2,h2=self.prepare([self.item(7,self.ids[0],'different')],name='otherbank');bank2=self.seal(p2,h2)
++        with self.assertRaises(ValueError):r.evaluate(ROOT,INDEX,p2,bank2,q,query)
++
++if __name__=='__main__':unittest.main()
+-- 
+2.56.1
+

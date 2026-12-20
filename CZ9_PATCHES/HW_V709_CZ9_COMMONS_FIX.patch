@@ -1,0 +1,620 @@
+From c149b393da4e8e859eec7f55a958310951409459 Mon Sep 17 00:00:00 2001
+From: JOANNA workspace <joanna@local.invalid>
+Date: Fri, 18 Dec 2026 08:37:05 +0100
+Subject: [PATCH] V709 CZ9: defer Commons pilot on search overload
+
+2026-12-18: original HW_V709_FANDOM_BATCH_PATCH.zip SHA256 8ea61f38eaa791be36bc4f4b78e03ba5617527b6b82b5400711484136f605eed, CRC and manifest 11/11. M4 user report: Python 3.13.17, isolated Pillow 13.0.0, pilot batch 1 attempt 1 returned 8/10 KeyError query and no photos. Diagnostic response: cirrussearch-too-busy-error. No confirmed model or variant. Five changes: structured API error parsing; bounded retry with 15-second default and Retry-After up to 60 seconds; whole-batch defer across discovery and acquisition; distinct historical attempt and integrity status; report-preserving CLI exit codes and regression tests. 27/27 tests on the isolated workspace (original 13 plus 14 new), bash syntax PASS. Simulated transport and shell test, not a second live pilot. Original code preserved. No production modification; V709 remains open. M4/SSD Git and native M1 recognition still pending; V704 and three original modules missing. Next: verify this patch and rerun offline tests on M4, save delta in existing Git and verify SSD, then one new pilot only after service recovery. Source guidance: https://www.mediawiki.org/wiki/API:Etiquette and https://www.mediawiki.org/wiki/Manual:Maxlag_parameter.
+---
+ .../jarvis_hw/fandom_acquire_v709.py          | 135 ++++++++++--
+ .../jarvis_hw/fandom_batch_v709.py            |  78 +++++--
+ .../tests/test_fandom_overload_v709.py        | 194 ++++++++++++++++++
+ RUN_PILOT.command                             |  17 +-
+ 4 files changed, 392 insertions(+), 32 deletions(-)
+ create mode 100644 NAKLADKA/HOT_WHEELS_V104_PREVIEW/tests/test_fandom_overload_v709.py
+
+diff --git a/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_acquire_v709.py b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_acquire_v709.py
+index 1744f2180fda137e4554d722a9a212e7dbb35c0f..ac480c0e3356cb249aeb4714cb2e7e09ec0183a3 100644
+--- a/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_acquire_v709.py
++++ b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_acquire_v709.py
+@@ -1,6 +1,11 @@
+ """Bounded Commons acquisition for the Fandom index. No Fandom scraping or automatic identity approval."""
+ import argparse
+ import json
++from datetime import datetime, timezone
++from email.utils import parsedate_to_datetime
++import math
++import time
++from urllib.error import HTTPError
+ from pathlib import Path
+ from urllib.parse import urlencode, urlsplit
+ from urllib.request import Request, build_opener, HTTPRedirectHandler
+@@ -13,6 +18,84 @@ LICENSES = {'https://creativecommons.org/licenses/by/4.0/',
+             'https://creativecommons.org/licenses/by-sa/3.0/',
+             'https://creativecommons.org/publicdomain/zero/1.0/'}
+ MAX_BATCH = 10
++RETRY_CODES = {'cirrussearch-too-busy-error', 'maxlag', 'ratelimited', 'readonly',
++               'http-429', 'http-502', 'http-503', 'http-504'}
++RETRY_DELAY = 15
++MAX_RETRY_DELAY = 60
++
++class CommonsError(ValueError):
++    def __init__(self, code, info, retry_after=None):
++        self.code = code
++        self.info = str(info)[:300]
++        self.retry_after = retry_after
++        super().__init__(f'{code}: {self.info}')
++
++    def record(self):
++        return dict(code=self.code, info=self.info, retry_after_seconds=self.retry_after)
++
++class Deferred(CommonsError):
++    """Stop the selected batch; do not continue requesting an overloaded service."""
++
++def retry_seconds(value):
++    if not value:
++        return None
++    try:
++        if str(value).strip().isdigit():
++            return int(value)
++        when = parsedate_to_datetime(value)
++        if when.tzinfo is None:
++            when = when.replace(tzinfo=timezone.utc)
++        return max(0, math.ceil((when - datetime.now(timezone.utc)).total_seconds()))
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++def api_json(raw, retry_after=None):
++    try:
++        data = json.loads(raw)
++    except (ValueError, UnicodeError) as exc:
++        raise CommonsError('invalid-json', 'API did not return valid JSON') from exc
++    if not isinstance(data, dict):
++        raise CommonsError('invalid-response', 'API response is not an object')
++    if 'error' in data:
++        error = data['error']
++        if not isinstance(error, dict) or not isinstance(error.get('code'), str):
++            raise CommonsError('invalid-error', 'Malformed API error')
++        raise CommonsError(error['code'], error.get('info', 'API error'), retry_after)
++    if not isinstance(data.get('query'), dict):
++        raise CommonsError('missing-query', 'API response has no query object')
++    return data
++
++def with_retry(operation, sleep=time.sleep, events=None):
++    """One retry per request, then defer the entire batch on continued overload."""
++    for attempt in range(2):
++        try:
++            return operation()
++        except HTTPError as exc:
++            code = 'http-' + str(exc.code)
++            if code not in RETRY_CODES:
++                raise
++            error = CommonsError(code, 'Wikimedia temporarily unavailable',
++                                 retry_seconds(exc.headers.get('Retry-After') if exc.headers else None))
++        except CommonsError as exc:
++            if exc.code not in RETRY_CODES:
++                raise
++            error = exc
++        delay = max(RETRY_DELAY, error.retry_after or 0)
++        if attempt or delay > MAX_RETRY_DELAY:
++            raise Deferred(error.code, error.info, error.retry_after)
++        if events is not None:
++            events.append(dict(code=error.code, delay_seconds=delay))
++        sleep(delay)
++
++def query_json(url, contact, transport, sleep, events):
++    return with_retry(lambda: api_json(transport(url, 2_000_000, contact)), sleep, events)
++
++def error_record(exc):
++    row = {'error': type(exc).__name__ + ': ' + str(exc)[:300]}
++    if isinstance(exc, CommonsError):
++        row['api_error'] = exc.record()
++    return row
++
+ SEEDS = {
+     'File:HOTWHEELS CHEVROLET COPO CAMARO.jpg': ("'13 COPO Camaro", "'18 COPO Camaro SS", "'68 COPO Camaro", "'69 COPO Camaro"),
+     'File:HOT WHEELS MAINLINE 2013 - CHEVY CAMARO.jpg': ('2013 Hot Wheels Chevy Camaro Special Edition',),
+@@ -35,7 +118,11 @@ def fetch(url, limit, contact):
+     req = Request(url, headers={'User-Agent': 'JarvisHWReference/0.1 ('+contact+')', 'Accept-Encoding': 'identity'})
+     with build_opener(NoRedirect()).open(req, timeout=30) as response:
+         raw = response.read(limit+1)
++        retry_after = retry_seconds(response.headers.get('Retry-After'))
+     if len(raw)>limit: raise ValueError('Response too large')
++    # Preserve a Retry-After header even when MediaWiki returns an HTTP 200 error object.
++    if u.netloc == 'commons.wikimedia.org' and retry_after is not None:
++        api_json(raw, retry_after)
+     return raw
+ 
+ 
+@@ -53,26 +140,35 @@ def seed_plan(index):
+     return result
+ 
+ 
+-def discover(index, page_ids, contact, transport=fetch):
++def discover(index, page_ids, contact, transport=fetch, sleep=time.sleep):
+     """Search only a small explicitly selected batch. Titles are leads, not verified labels."""
+     if not 1<=len(page_ids)<=MAX_BATCH or len(set(page_ids))!=len(page_ids):
+         raise ValueError('Discovery batch must contain 1..10 distinct pages')
+     pages={r['page_id']:r for r in index['rows'] if r['scope']=='eligible'}
+     if not set(page_ids)<=pages.keys(): raise ValueError('Out of scope')
+-    found={}; errors=[]
+-    for pid in page_ids:
++    found={}; errors=[]; events=[]; deferred=None; remaining=[]; successful=[]
++    for i, pid in enumerate(page_ids):
+         try:
+             name=pages[pid]['name'].replace('"',' ')
+             q=urlencode({'action':'query','format':'json','list':'search','srnamespace':6,'srlimit':5,
+                          'srsearch':'"Hot Wheels" "'+name+'"','maxlag':5})
+-            data=json.loads(transport(API+'?'+q,2_000_000,contact))
+-            for hit in data['query']['search'][:5]:
++            data=query_json(API+'?'+q, contact, transport, sleep, events)
++            hits=data['query'].get('search')
++            if not isinstance(hits,list) or any(not isinstance(hit,dict) or not isinstance(hit.get('title'),str) for hit in hits[:5]):
++                raise CommonsError('invalid-search', 'Malformed search results')
++            for hit in hits[:5]:
+                 title=hit['title']
+                 if title.startswith('File:'):
+                     found.setdefault(title,[])
+                     if pid not in found[title]: found[title].append(pid)
+-        except Exception as e: errors.append({'page_id':pid,'error':type(e).__name__+': '+str(e)[:300]})
+-    return {'plan':[{'title':t,'candidate_page_ids':ids} for t,ids in found.items()], 'errors':errors}
++            successful.append(pid)
++        except Exception as e:
++            errors.append(dict(page_id=pid, **error_record(e)))
++            if isinstance(e, Deferred):
++                deferred=e.record();remaining=list(page_ids[i+1:]);break
++    return {'plan':[{'title':t,'candidate_page_ids':ids} for t,ids in found.items()],
++            'errors':errors,'retry_events':events,'successful_page_ids':successful,
++            'deferred':deferred,'unattempted_page_ids':remaining}
+ 
+ 
+ def license_url(s):
+@@ -82,7 +178,7 @@ def license_url(s):
+     return s.rstrip('/')+'/'
+ 
+ 
+-def acquire(index, plan, out, contact, transport=fetch):
++def acquire(index, plan, out, contact, transport=fetch, sleep=time.sleep):
+     if not isinstance(contact,str) or not contact.strip() or any(c in contact for c in '\r\n'):
+         raise ValueError('Contact required for Wikimedia User-Agent')
+     if not 1<=len(plan)<=MAX_BATCH: raise ValueError('Batch must contain 1..10 titles')
+@@ -94,13 +190,13 @@ def acquire(index, plan, out, contact, transport=fetch):
+             raise ValueError('Invalid acquisition task')
+         seen.add(title)
+     out=Path(out);out.mkdir(mode=0o700,parents=False,exist_ok=False)
+-    rows=[]; hashes=set(); pixel_hashes=set()
+-    for task in plan:
++    rows=[]; hashes=set(); pixel_hashes=set(); events=[]; deferred=None; remaining=[]
++    for i, task in enumerate(plan):
+         row=dict(task, state='blocked', model_reviewed=False, rights_reviewed=False, variant_reviewed=False)
+         try:
+             query=urlencode({'action':'query','format':'json','formatversion':2,'titles':task['title'],
+                               'prop':'imageinfo','iiprop':'url|size|mime|extmetadata','iilimit':1,'maxlag':5})
+-            payload=json.loads(transport(API+'?'+query, 2_000_000, contact))
++            payload=query_json(API+'?'+query, contact, transport, sleep, events)
+             page,=payload['query']['pages']; info,=page['imageinfo']
+             if page['title'].replace('_',' ')!=task['title'].replace('_',' '): raise ValueError('Unexpected file identity')
+             md=info['extmetadata']; value=lambda key:md.get(key,{}).get('value','')
+@@ -111,7 +207,7 @@ def acquire(index, plan, out, contact, transport=fetch):
+                 raise ValueError('Image limit or MIME')
+             source=info['descriptionurl']; u=urlsplit(source)
+             if u.scheme!='https' or u.netloc!='commons.wikimedia.org': raise ValueError('Invalid source')
+-            raw=transport(info['url'], bank.MAX_IMAGE, contact)
++            raw=with_retry(lambda: transport(info['url'], bank.MAX_IMAGE, contact), sleep, events)
+             if len(raw)!=info['size']: raise ValueError('Image size mismatch')
+             dims,ph=bank.image_info(raw); h=bank.digest(raw)
+             if h in hashes or ph in pixel_hashes: raise ValueError('Duplicate reference')
+@@ -125,9 +221,14 @@ def acquire(index, plan, out, contact, transport=fetch):
+                        image_source=source,author=author,rights_basis=lic,rights_evidence=source,
+                        original_url=info['url'],commons_title=page['title'])
+         except Exception as e:
+-            row['error']=type(e).__name__+': '+str(e)[:300]
++            row.update(error_record(e))
++            if isinstance(e, Deferred):
++                row['state']='deferred';deferred=e.record();remaining=[t['title'] for t in plan[i+1:]]
+         rows.append(row)
+-    result={'schema':'jarvis-commons-acquire-v709','catalog_sha256':index['catalog_sha256'],'rows':rows}
++        if deferred:
++            break
++    result={'schema':'jarvis-commons-acquire-v709','catalog_sha256':index['catalog_sha256'],'rows':rows,
++            'retry_events':events,'deferred':deferred,'unattempted_titles':remaining}
+     bank.write_new(out/'acquisition.json',result)
+     return result
+ 
+@@ -165,13 +266,13 @@ def main():
+     s=sub.add_parser('review-import');s.add_argument('index');s.add_argument('acquisition');s.add_argument('decisions');s.add_argument('directory');s.add_argument('out')
+     a=p.parse_args(); load=lambda p:json.loads(Path(p).read_text(encoding='utf-8')); idx=load(a.index)
+     if a.cmd=='acquire':
+-        result=acquire(idx,load(a.plan),a.out,a.contact);print([(r['title'],r['state']) for r in result['rows']]);return
++        result=acquire(idx,load(a.plan),a.out,a.contact);print([(r['title'],r['state']) for r in result['rows']]);return 75 if result['deferred'] else 1 if any(r['state']=='blocked' for r in result['rows']) else 0
+     if a.cmd=='discover':
+-        result=discover(idx,a.page_id,a.contact);bank.write_new(a.out,result);print('Candidates:',len(result['plan']),'errors:',len(result['errors']));return
++        result=discover(idx,a.page_id,a.contact);bank.write_new(a.out,result);print('Candidates:',len(result['plan']),'errors:',len(result['errors']));return 75 if result['deferred'] else 1 if result['errors'] else 0
+     if a.cmd=='queue': result=queue(idx)
+     elif a.cmd=='seeds':result=seed_plan(idx)
+     else:result=prepare_import(idx,load(a.acquisition),load(a.decisions),a.directory)
+     bank.write_new(a.out,result)
+     print('Records:',len(result if isinstance(result,list) else result['rows']))
+ 
+-if __name__=='__main__':main()
++if __name__=='__main__':raise SystemExit(main())
+diff --git a/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_batch_v709.py b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_batch_v709.py
+index 5b31a2a0b4d1833a36f91290cbfac9bb7bfe3d51..24122a8a9c8401d66d1583ca9f486e3628cf3271 100644
+--- a/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_batch_v709.py
++++ b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/jarvis_hw/fandom_batch_v709.py
+@@ -21,7 +21,7 @@ def batches(index):
+     return [ids[i:i+acq.MAX_BATCH] for i in range(0,len(ids),acq.MAX_BATCH)]
+ 
+ 
+-def run_batch(index, root, number, contact, transport=acq.fetch, delay=1.0):
++def run_batch(index, root, number, contact, transport=acq.fetch, delay=1.0, retry_sleep=time.sleep):
+     """One bounded batch per invocation; completed/partial attempts preserved separately."""
+     groups=batches(index)
+     if not 1<=number<=len(groups): raise ValueError('Invalid batch number')
+@@ -39,17 +39,32 @@ def run_batch(index, root, number, contact, transport=acq.fetch, delay=1.0):
+     def paced(url,limit,who):
+         if delay: time.sleep(max(1,delay))
+         return transport(url,limit,who)
+-    discovery=acq.discover(index,groups[number-1],contact,paced)
++    discovery=acq.discover(index,groups[number-1],contact,paced,retry_sleep)
+     bank.write_new(out/'discovery.json',discovery)
+-    plan=discovery['plan']; reports=[]
+-    for i in range(0,len(plan),acq.MAX_BATCH):
+-        folder=out/f'images_{i//acq.MAX_BATCH+1:03d}'
+-        report=acq.acquire(index,plan[i:i+acq.MAX_BATCH],folder,contact,paced)
+-        reports.append(str(folder.relative_to(root)/'acquisition.json'))
++    plan=discovery['plan']; reports=[]; deferred=discovery['deferred']
++    retries=list(discovery['retry_events']); blocked=0; downloaded=0
++    unattempted_titles=[task['title'] for task in plan] if deferred else []
++    if not deferred:
++        for i in range(0,len(plan),acq.MAX_BATCH):
++            folder=out/f'images_{i//acq.MAX_BATCH+1:03d}'
++            report=acq.acquire(index,plan[i:i+acq.MAX_BATCH],folder,contact,paced,retry_sleep)
++            reports.append(str(folder.relative_to(root)/'acquisition.json'))
++            retries.extend(report['retry_events'])
++            blocked+=sum(r['state']=='blocked' for r in report['rows'])
++            downloaded+=sum(r['state']=='pending_review' for r in report['rows'])
++            if report['deferred']:
++                deferred=report['deferred']
++                unattempted_titles=report['unattempted_titles']+[t['title'] for t in plan[i+acq.MAX_BATCH:]]
++                break
++    state='deferred' if deferred else 'attempt_partial' if discovery['errors'] or blocked else 'attempt_complete'
+     result={'schema':'jarvis-fandom-batch-v709','catalog_sha256':index['catalog_sha256'],
+             'number':number,'attempt':attempt,'page_ids':groups[number-1],
+             'discovery_errors':discovery['errors'],'candidate_titles':len(plan),'reports':reports,
+-            'state':'attempt_complete','reviewed':False}
++            'successful_searches':len(discovery['successful_page_ids']),
++            'unattempted_page_ids':discovery['unattempted_page_ids'],
++            'unattempted_titles':unattempted_titles,'retry_events':retries,
++            'deferred':deferred,'blocked_images':blocked,'downloaded_images':downloaded,
++            'state':state,'reviewed':False}
+     bank.write_new(out/'batch.json',result)
+     return out,result
+ 
+@@ -57,19 +72,29 @@ def run_batch(index, root, number, contact, transport=acq.fetch, delay=1.0):
+ def collect(index,root):
+     """Read immutable attempt reports; recheck every candidate's actual bytes before counting."""
+     root=Path(root).resolve(strict=True); known={r['page_id'] for r in acq.queue(index)}
+-    groups=batches(index);rows=[]; problems=[]; attempted=set(); seen={}; pixels={}
++    groups=batches(index);rows=[]; problems=[]; attempted=set(); seen={}; pixels={}; attempts=[]
+     for report in sorted(root.glob('batch_*/attempt_*/batch.json')):
+         try:
+             if not report.resolve().is_relative_to(root): raise ValueError('Path escape')
+             b=load(report);n=b['number']
+             if b['catalog_sha256']!=index['catalog_sha256'] or not 1<=n<=len(groups) or b['page_ids']!=groups[n-1]: raise ValueError('Batch identity')
+             attempted.add(n)
++            failed=len(b.get('discovery_errors',[]))
++            summary=dict(report=str(report.relative_to(root)),number=n,
++                         state=b.get('state','unknown'),discovery_errors=failed,
++                         candidate_titles=b.get('candidate_titles',0),
++                         unattempted_pages=len(b.get('unattempted_page_ids',[])),
++                         unattempted_titles=len(b.get('unattempted_titles',[])),
++                         blocked_images=0,downloaded_images=0,
++                         deferred=b.get('deferred'))
++            attempts.append(summary)
+             for rel in b['reports']:
+                 p=(root/rel).resolve(strict=True)
+                 if not p.is_relative_to(report.parent.resolve()) or p.name!='acquisition.json': raise ValueError('Report path')
+                 a=load(p)
+                 if a['catalog_sha256']!=index['catalog_sha256']: raise ValueError('Catalog changed')
+                 for r in a['rows']:
++                    if r['state']=='blocked': summary['blocked_images']+=1
+                     if r['state']!='pending_review': continue
+                     if not r['candidate_page_ids'] or not set(r['candidate_page_ids'])<=known: raise ValueError('Scope')
+                     if Path(r['file']).name!=r['file']: raise ValueError('Image basename')
+@@ -77,13 +102,17 @@ def collect(index,root):
+                     if f.is_symlink() or f.stat().st_size>bank.MAX_IMAGE: raise ValueError('Image path/size')
+                     raw=f.read_bytes();dim,ph=bank.image_info(raw);h=bank.digest(raw)
+                     if (h,ph)!=(r['sha256'],r['pixel_sha256']): raise ValueError('Image changed')
++                    summary['downloaded_images']+=1
+                     if h in seen or ph in pixels:
+                         prior=seen.get(h,pixels.get(ph));prior['candidate_page_ids']=sorted(set(prior['candidate_page_ids'])|set(r['candidate_page_ids']))
+                         prior['duplicate_sources'].append(str(p.relative_to(root)));continue
+                     row=dict(r,file=str(f.relative_to(root)),model_reviewed=False,rights_reviewed=False,variant_reviewed=False,duplicate_sources=[])
+                     seen[h]=row;pixels[ph]=row;rows.append(row)
++            # Historical V709 called a failed attempt complete; retain bytes, correct its status in the inventory.
++            if summary['state']=='attempt_complete' and (failed or summary['blocked_images']):
++                summary['state']='attempt_partial'
+         except Exception as e: problems.append({'report':str(report.relative_to(root)),'error':str(e)[:300]})
+-    return {'schema':'jarvis-fandom-inventory-v709','catalog_sha256':index['catalog_sha256'],'attempted_batches':sorted(attempted),'total_batches':len(groups),'rows':rows,'problems':problems,'confirmed_models':0}
++    return {'schema':'jarvis-fandom-inventory-v709','catalog_sha256':index['catalog_sha256'],'attempted_batches':sorted(attempted),'total_batches':len(groups),'rows':rows,'problems':problems,'attempts':attempts,'confirmed_models':0}
+ 
+ 
+ def review_html(index, inventory, root):
+@@ -92,6 +121,17 @@ def review_html(index, inventory, root):
+     esc=lambda s:html.escape(str(s),quote=True)
+     from urllib.parse import quote
+     parts=['<!doctype html><meta charset="utf-8"><title>JARVIS: kandydaci do weryfikacji</title><style>body{font:16px system-ui;max-width:950px;margin:2em auto}article{border-bottom:1px solid #bbb;padding:1em}img{max-width:320px;max-height:240px}</style><h1>Kandydaci do ręcznej weryfikacji</h1><p>Żaden model ani wariant nie został automatycznie zatwierdzony.</p>']
++    parts.append('<h2>Stan prób</h2><p>Unikalne zdjęcia do weryfikacji: '+esc(len(inventory['rows']))+
++                 '; problemy integralności: '+esc(len(inventory['problems']))+'.</p>')
++    for a in inventory.get('attempts',[]):
++        parts.append('<p>Partia '+esc(a['number'])+': '+esc(a['state'])+
++                     '; błędy wyszukiwania: '+esc(a['discovery_errors'])+
++                     '; pominięte wyszukiwania: '+esc(a['unattempted_pages'])+
++                     '; zablokowane zdjęcia: '+esc(a['blocked_images'])+
++                     '; zdjęcia zapisane: '+esc(a['downloaded_images'])+
++                     ('; powód: '+esc(a['deferred']['code']) if a.get('deferred') else '')+'</p>')
++    if not inventory['rows']:
++        parts.append('<p>Brak zdjęć do weryfikacji. Nie można ocenić skuteczności rozpoznawania.</p>')
+     for r in inventory['rows']:
+         p=(root/r['file']).resolve(strict=True)
+         if not p.is_relative_to(root): raise ValueError('Image path')
+@@ -167,6 +207,16 @@ def main():
+     args=p.parse_args();idx=load(args.index)
+     if args.cmd=='run':
+         out,result=run_batch(idx,args.root,args.batch,args.contact);print(out,result)
++        print('Stan:',result['state'],'Pobrane do weryfikacji:',result['downloaded_images'])
++        if result['deferred']:
++            print('Wikimedia przeciążona. Partia odłożona; nie ponawiaj natychmiast.')
++            return 75
++        if result['state']=='attempt_partial':
++            return 1
++        if not result['downloaded_images']:
++            print('Brak nowych zdjęć: pilot bez wyniku.')
++            return 2
++        return 0
+     elif args.cmd=='plan':bank.write_new(args.out,batches(idx))
+     elif args.cmd=='review-import':
+         result=review_import(idx,args.root,load(args.decisions),args.out);print('Reviewed references:',len(result['rows']))
+@@ -180,6 +230,10 @@ def main():
+         result=collect(idx,args.root);bank.write_new(args.out,result)
+         if args.html:
+             with (Path(args.root)/('review_'+Path(args.out).stem+'.html')).open('x',encoding='utf-8') as f:f.write(review_html(idx,result,args.root))
+-        print('Candidates:',len(result['rows']),'Problems:',len(result['problems']))
++        print('Candidates:',len(result['rows']),'Integrity problems:',len(result['problems']))
++        for a in result['attempts']:
++            print('Batch',a['number'],a['state'],'search errors:',a['discovery_errors'],
++                  'unattempted searches:',a['unattempted_pages'],'blocked images:',a['blocked_images'])
++        return 1 if result['problems'] else 0
+ 
+-if __name__=='__main__':main()
++if __name__=='__main__':raise SystemExit(main())
+diff --git a/NAKLADKA/HOT_WHEELS_V104_PREVIEW/tests/test_fandom_overload_v709.py b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/tests/test_fandom_overload_v709.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7685e8fc29a29178308566ec9c789555f52758c0
+--- /dev/null
++++ b/NAKLADKA/HOT_WHEELS_V104_PREVIEW/tests/test_fandom_overload_v709.py
+@@ -0,0 +1,194 @@
++"""Regression cases for the real Commons overload returned to the M4 pilot."""
++import contextlib
++import io
++import json
++import os
++from pathlib import Path
++import tempfile
++import subprocess
++import unittest
++from unittest.mock import patch
++from urllib.error import HTTPError
++from urllib.parse import parse_qs, urlsplit
++from PIL import Image
++from jarvis_hw import fandom_acquire_v709 as acq
++from jarvis_hw import fandom_batch_v709 as b
++
++BUSY = b'{"error":{"code":"cirrussearch-too-busy-error","info":"Search is currently too busy. Please try again later."}}'
++EMPTY = b'{"query":{"search":[]}}'
++HIT = b'{"query":{"search":[{"title":"File:fixture.png"}]}}'
++
++class Overload(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.idx=b.load(os.environ['HW_FANDOM_INDEX'])
++        cls.pages=b.batches(cls.idx)[0]
++    def setUp(self):
++        d=tempfile.TemporaryDirectory()
++        self.addCleanup(d.cleanup)
++        self.root=Path(d.name)
++        self.waits=[]
++        self.calls=[]
++    def use(self,*replies):
++        iterator=iter(replies)
++        def transport(url,limit,contact):
++            self.calls.append(url)
++            try: r=next(iterator)
++            except StopIteration: self.fail('unexpected extra request')
++            if isinstance(r,Exception): raise r
++            return r
++        return transport
++    def discover(self,transport):
++        return acq.discover(self.idx,self.pages,'test contact',transport,self.waits.append)
++    def runbatch(self,transport):
++        return b.run_batch(self.idx,self.root,1,'test contact',transport,0,self.waits.append)
++
++    def test_exact_busy_stops_entire_batch(self):
++        out,r=self.runbatch(self.use(BUSY,BUSY))
++        self.assertEqual(len(self.calls),2)
++        self.assertEqual(self.waits,[15])
++        self.assertEqual(r['state'],'deferred')
++        self.assertEqual(r['deferred']['code'],'cirrussearch-too-busy-error')
++        self.assertEqual(r['unattempted_page_ids'],self.pages[1:])
++        self.assertEqual(r['downloaded_images'],0)
++        self.assertEqual(r['reports'],[])
++        self.assertTrue((out/'batch.json').exists())
++        inv=b.collect(self.idx,self.root)
++        self.assertEqual(inv['attempts'][0]['state'],'deferred')
++        self.assertEqual(inv['attempts'][0]['unattempted_pages'],9)
++        self.assertFalse(inv['problems'])
++        self.assertIn('cirrussearch-too-busy-error', b.review_html(self.idx,inv,self.root))
++
++    def test_recover_after_single_busy(self):
++        r=self.discover(self.use(BUSY,*[EMPTY]*10))
++        self.assertEqual(len(self.calls),11)
++        self.assertEqual(self.waits,[15])
++        self.assertEqual(r['successful_page_ids'],self.pages)
++        self.assertFalse(r['errors'])
++        self.assertIsNone(r['deferred'])
++        self.assertEqual(r['retry_events'],[dict(code='cirrussearch-too-busy-error',delay_seconds=15)])
++
++    def test_overload_after_success_no_image_acquisition(self):
++        _,r=self.runbatch(self.use(HIT,BUSY,BUSY))
++        self.assertEqual(len(self.calls),3)
++        self.assertEqual(r['candidate_titles'],1)
++        self.assertEqual(r['successful_searches'],1)
++        self.assertEqual(r['unattempted_titles'],['File:fixture.png'])
++        self.assertEqual(r['reports'],[])
++
++    def test_http_retry_after_honored(self):
++        e=HTTPError(acq.API,429,'rate limited',{'Retry-After':'42'},None)
++        r=self.discover(self.use(e,*[EMPTY]*10))
++        self.assertEqual(self.waits,[42])
++        self.assertFalse(r['errors'])
++
++    def test_long_retry_after_defers_without_retry(self):
++        e=HTTPError(acq.API,503,'busy',{'Retry-After':'120'},None)
++        r=self.discover(self.use(e))
++        self.assertEqual(len(self.calls),1)
++        self.assertEqual(self.waits,[])
++        self.assertEqual(r['deferred']['retry_after_seconds'],120)
++        self.assertEqual(len(r['unattempted_page_ids']),9)
++
++    def test_http200_retry_after_is_respected(self):
++        error=acq.CommonsError('maxlag','lag',90)
++        r=self.discover(self.use(error))
++        self.assertEqual(r['deferred']['code'],'maxlag')
++        self.assertEqual(len(self.calls),1)
++
++    def test_maxlag_busy_stops(self):
++        lag=b'{"error":{"code":"maxlag","info":"Waiting for a server"}}'
++        r=self.discover(self.use(lag,lag))
++        self.assertEqual(r['deferred']['code'],'maxlag')
++        self.assertEqual(self.waits,[15])
++
++    def test_nontransient_errors_distinct_from_empty_search(self):
++        r=self.discover(self.use(b'{"error":{"code":"badvalue","info":"bad argument"}}',
++                                 b'{}',b'not-json',b'{"query":{"search":null}}',*[EMPTY]*6))
++        self.assertFalse(self.waits)
++        self.assertEqual([x['api_error']['code'] for x in r['errors']],
++                         ['badvalue','missing-query','invalid-json','invalid-search'])
++        self.assertEqual(len(r['successful_page_ids']),6)
++        self.assertIsNone(r['deferred'])
++
++    def test_acquisition_stops_after_metadata_overload(self):
++        _,r=self.runbatch(self.use(*[HIT]*10,BUSY,BUSY))
++        self.assertEqual(len(self.calls),12)
++        self.assertEqual(r['state'],'deferred')
++        self.assertEqual(r['downloaded_images'],0)
++        a=b.load(self.root/r['reports'][0])
++        self.assertEqual(a['rows'][0]['state'],'deferred')
++        self.assertEqual(a['rows'][0]['api_error']['code'],'cirrussearch-too-busy-error')
++
++    def test_acquisition_image_http_overload_stops(self):
++        raw=io.BytesIO()
++        Image.new('RGB',(64,40),'green').save(raw,format='PNG')
++        meta=json.dumps({'query':{'pages':[{'title':'File:fixture.png','imageinfo':[{
++            'size':len(raw.getvalue()),'mime':'image/png',
++            'descriptionurl':'https://commons.wikimedia.org/wiki/File:fixture.png',
++            'url':'https://upload.wikimedia.org/wikipedia/commons/a/a0/fixture.png',
++            'extmetadata':{'LicenseUrl':{'value':'https://creativecommons.org/licenses/by/4.0/'},
++                           'Artist':{'value':'fixture'}}}]}]}}).encode()
++        e=HTTPError(acq.API,503,'busy',{'Retry-After':'90'},None)
++        _,r=self.runbatch(self.use(*[HIT]*10,meta,e))
++        self.assertEqual(r['state'],'deferred')
++        self.assertEqual(r['downloaded_images'],0)
++        self.assertEqual(len(self.calls),12)
++        self.assertEqual(self.waits,[])
++
++    def test_historical_failed_attempt_not_reported_complete(self):
++        out=self.root/'batch_0001'/'attempt_0001'
++        out.mkdir(parents=True)
++        b.bank.write_new(out/'batch.json',dict(schema='jarvis-fandom-batch-v709',
++            catalog_sha256=self.idx['catalog_sha256'],number=1,attempt=1,page_ids=self.pages,
++            discovery_errors=[dict(page_id=self.pages[i],error="KeyError: 'query'") for i in range(8)],
++            candidate_titles=0,reports=[],state='attempt_complete',reviewed=False))
++        r=b.collect(self.idx,self.root)
++        self.assertEqual(r['attempts'][0]['state'],'attempt_partial')
++        self.assertEqual(r['attempts'][0]['discovery_errors'],8)
++        self.assertFalse(r['problems'])
++        self.assertFalse(r['rows'])
++
++    def test_empty_search_is_not_a_successful_photo_pilot(self):
++        out,r=self.runbatch(self.use(*[EMPTY]*10))
++        self.assertEqual(r['state'],'attempt_complete')
++        self.assertEqual(r['downloaded_images'],0)
++        argv=['batch','run',os.environ['HW_FANDOM_INDEX'],str(self.root),'--batch','1','--contact','test']
++        with patch.object(b,'run_batch',return_value=(out,r)),patch('sys.argv',argv),contextlib.redirect_stdout(io.StringIO()) as capture:
++            self.assertEqual(b.main(),2)
++        self.assertIn('pilot bez wyniku',capture.getvalue())
++
++    def test_cli_deferred_exit_code(self):
++        out,r=self.runbatch(self.use(BUSY,BUSY))
++        argv=['batch','run',os.environ['HW_FANDOM_INDEX'],str(self.root),'--batch','1','--contact','test']
++        with patch.object(b,'run_batch',return_value=(out,r)),patch('sys.argv',argv),contextlib.redirect_stdout(io.StringIO()):
++            self.assertEqual(b.main(),75)
++
++    def test_launcher_preserves_report_and_deferred_exit(self):
++        # Exercise the actual shell launcher with a simulated Python CLI.
++        mockbin=self.root/'bin'; mockbin.mkdir()
++        python=mockbin/'python3'
++        python.write_text("""#!/bin/bash
++case "$1" in
++  -c) exit 0 ;;
++  -m)
++    case "$3" in
++      run) mkdir -p "$5"; exit 75 ;;
++      inventory) printf '{}' > "$6"; exit 0 ;;
++    esac ;;
++esac
++exit 99
++""")
++        python.chmod(0o700)
++        home=self.root/'home'; home.mkdir()
++        script=Path(__file__).resolve().parents[3]/'RUN_PILOT.command'
++        env=dict(os.environ, HOME=str(home), PATH=str(mockbin)+os.pathsep+os.environ['PATH'])
++        r=subprocess.run(['bash',str(script)],input='1\nfixture contact\n',env=env,
++                         text=True,capture_output=True,timeout=15)
++        self.assertEqual(r.returncode,75,r.stdout+r.stderr)
++        self.assertIn('Kod zakończenia partii: 75; inwentarza: 0',r.stdout)
++        root=home/'Downloads'/'JARVIS HOT WHEELS'/'FANDOM_REFERENCJE_V709'
++        self.assertEqual(len(list(root.glob('inventory_*.json'))),1)
++
++if __name__=='__main__':
++    unittest.main()
+diff --git a/RUN_PILOT.command b/RUN_PILOT.command
+index 6217e086011c5c021337389bcf4f5b8e88c3804c..e266a673f6e3222cd5a7ffb3fe0c5660da9efb96 100755
+--- a/RUN_PILOT.command
++++ b/RUN_PILOT.command
+@@ -13,8 +13,19 @@ read -r -p 'Numer partii (1..369, Enter = 1): ' batch
+ batch=${batch:-1}
+ read -r -p 'Kontakt dla Wikimedia (adres projektu lub kontakt operatora): ' contact
+ if [[ -z "$contact" ]]; then echo 'Kontakt wymagany. Przerwano.'; exit 1; fi
+-python3 -m jarvis_hw.fandom_batch_v709 run catalog_index.json "$root" --batch "$batch" --contact "$contact"
++status=0
++python3 -m jarvis_hw.fandom_batch_v709 run catalog_index.json "$root" --batch "$batch" --contact "$contact" || status=$?
+ report="$root/inventory_$(date +%Y%m%d_%H%M%S)_$$.json"
+-python3 -m jarvis_hw.fandom_batch_v709 inventory catalog_index.json "$root" "$report" --html
+-if [[ "$(uname -s)" == Darwin ]]; then open "$root/review_$(basename "$report" .json).html"; fi
++inventory_status=0
++if [[ -d "$root" ]]; then
++  python3 -m jarvis_hw.fandom_batch_v709 inventory catalog_index.json "$root" "$report" --html || inventory_status=$?
++else
++  echo 'Nie utworzono katalogu pilota.'
++  exit "$status"
++fi
++if [[ "$(uname -s)" == Darwin && -f "$root/review_$(basename "$report" .json).html" ]]; then open "$root/review_$(basename "$report" .json).html"; fi
+ printf '\nRaport: %s\n' "$report"
++
++printf 'Kod zakończenia partii: %s; inwentarza: %s\n' "$status" "$inventory_status"
++if [[ "$inventory_status" != 0 ]]; then exit "$inventory_status"; fi
++exit "$status"
+-- 
+2.56.1
+
